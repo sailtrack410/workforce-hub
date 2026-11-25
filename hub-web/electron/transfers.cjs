@@ -24,7 +24,7 @@ class Transfers {
   }
   status(scope, id, status) {
     const file = this.file(scope, id), entry = JSON.parse(fs.readFileSync(file + '.json', 'utf8'));
-    if (entry.scope !== scope || !['failed', 'done', 'pending'].includes(status)) throw new Error('上传状态无效');
+    if (entry.scope !== scope || !['failed', 'done', 'pending', 'paused'].includes(status)) throw new Error('上传状态无效');
     this.save(scope, id, { ...entry.metadata, status });
     if (status === 'done') {
       fs.rmSync(file + '.bin', { force: true });
@@ -32,6 +32,6 @@ class Transfers {
     }
   }
   discard(scope, id) { const file = this.file(scope, id); for (const suffix of ['.bin', '.json']) fs.rmSync(file + suffix, { force: true }); }
-  bytes(scope) { return this.list(scope).filter(row => row.status !== 'done').reduce((sum, row) => sum + row.fileSize, 0); }
+  bytes(scope) { return this.list(scope).filter(row => row.direction !== 'download' && row.status !== 'done').reduce((sum, row) => sum + row.fileSize, 0); }
 }
 module.exports = { Transfers };

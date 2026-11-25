@@ -211,6 +211,13 @@ export const fileApi = {
   browser: (query: { folderId?: EntityId; keyword?: string; fileType?: string } = {}) =>
     http.get<EmployeeFileBrowserResponse>('/api/employee/files/browser', query),
   folders: () => http.get<EmployeeFileFolderResponse[]>('/api/employee/files/folders'),
+  quota: () => http.get<import('./types').FileQuotaResponse>('/api/employee/files/quota'),
+  recycleBin: (query: { pageNo?: number; pageSize?: number } = {}) =>
+    http.get<PageResult<EmployeeFileResponse>>('/api/employee/files/recycle-bin', query),
+  move: (attachmentRefId: EntityId, targetFolderId: EntityId | null) =>
+    http.post<EmployeeFileResponse>(`/api/employee/files/${id(attachmentRefId)}/move`, { targetFolderId }),
+  restore: (attachmentRefId: EntityId) =>
+    http.post(`/api/employee/files/${id(attachmentRefId)}/restore`, {}),
   createFolder: (request: { parentFolderId?: EntityId | null; folderName: string }) =>
     http.post<EmployeeFileFolderResponse>('/api/employee/files/folders', request),
   trash: (attachmentRefId: EntityId, reason?: string) =>

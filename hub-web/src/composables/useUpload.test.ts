@@ -46,3 +46,26 @@ it('恢复会话上传后使用原标识将文件消息写入持久队列', asyn
   expect(result.message?.status).toBe('PENDING');
   expect(result.message?.attachments?.[0].displayName).toBe('a.txt');
 });
+it('已暂停上传保留暂存和幂等标识，不申请票据或确认文件', async () => {
+  const uploadStatus = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('window', { workforceDesktop: { cacheContext: async () => 'account', uploadStatus } });
+  const signal = AbortSignal.abort(new DOMException('暂停', 'AbortError'));
+  const file = new File(['fixture'], 'a.txt') as unknown as globalThis.File;
+  await expect(uploadEmployeeFile({ file, ownerType: 'PERSONAL_FILE', transferId: 'original', signal })).rejects.toThrow('暂停');
+  expect(fileApi.createUploadTicket).not.toHaveBeenCalled(); expect(fileApi.confirmUpload).not.toHaveBeenCalled();
+  expect(uploadStatus).toHaveBeenCalledWith('account', 'original', 'paused');
+});
+it('浏览器上传按实际已发送字节报告进度，完成后确认附件', async () => {
+  vi.stubGlobal('window', {});
+  const progress = vi.fn();
+  vi.mocked(fileApi.createUploadTicket).mockResolvedValue({ uploadTicketId: 'ticket', objectKey: 'key', uploadUrl: 'https://storage.test/upload' } as never);
+  vi.mocked(fileApi.confirmUpload).mockResolvedValue({ attachmentRefId: '123' } as never);
+  vi.stubGlobal('XMLHttpRequest', class {
+    upload: { onprogress?: Function } = {}; status = 200; onload?: Function;
+    open() {} setRequestHeader() {}
+    send() { this.upload.onprogress?.({ loaded: 3 }); this.onload?.(); }
+  });
+  const file = new File(['abc'], 'a.txt') as unknown as globalThis.File;
+  await uploadEmployeeFile({ file, ownerType: 'PERSONAL_FILE', onProgress: progress });
+  expect(progress).toHaveBeenCalledWith(3); expect(fileApi.confirmUpload).toHaveBeenCalledWith(expect.objectContaining({ fileSize: 3 }));
+});

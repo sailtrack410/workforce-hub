@@ -1,14 +1,103 @@
 import { currentContext } from './localData';
 import { uploadEmployeeFile } from '@/composables/useUpload';
+import { ref } from 'vue';
+import { useSessionStore } from '@/stores/session';
 export interface UploadRecord {
   id: string; fileName: string; mimeType: string; fileSize: number; ownerType: string;
   ownerId?: string | number | null; folderId?: string | number | null; taskId?: string; conversationId?: string; status?: string; createdAt?: number;
+}
+export interface TransferRecord extends UploadRecord {
+  direction: 'upload' | 'download';
+  received?: number;
+  error?: string;
+  attachmentRefId?: string;
+  savePath?: string;
+}
+export const transferRecords = ref<TransferRecord[]>([]);
+const activeUploads = new Map<string, AbortController>();
+const uploadFiles = new Map<string, File>();
+const cancelling = new Set<string>();
+let account = '';
+async function transferScope() {
+  const context = await currentContext();
+  const key = context ?? String(useSessionStore().user?.userId ?? '');
+  if (account !== key) {
+    for (const controller of activeUploads.values()) controller.abort();
+    activeUploads.clear(); uploadFiles.clear(); transferRecords.value = []; account = key;
+  }
+  return context;
+}
+export async function refreshTransfers() {
+  const context = await transferScope();
+  if (!context) return;
+  const [saved, downloads] = await Promise.all([window.workforceDesktop!.uploads(context), window.workforceDesktop?.downloads?.(context) ?? []]);
+  if (context !== account || await currentContext() !== context) return;
+  const local = transferRecords.value.filter(row => row.direction === 'upload');
+  transferRecords.value = [...saved.map(row => local.find(item => item.id === row.id) ?? { ...row, direction: 'upload' as const, status: row.status === 'pending' ? 'paused' : row.status }), ...local.filter(row => activeUploads.has(row.id) && !saved.some(item => item.id === row.id)), ...downloads];
+}
+async function runUpload(record: TransferRecord, file: File, stage: boolean) {
+  const controller = new AbortController();
+  activeUploads.set(record.id, controller); uploadFiles.set(record.id, file);
+  record.status = 'pending'; record.received = 0; record.error = '';
+  try {
+    const result = await uploadEmployeeFile({ file, ownerType: record.ownerType, ownerId: record.ownerId, folderId: record.folderId, transferId: record.id, taskId: record.taskId, conversationId: record.conversationId, stage, signal: controller.signal, onProgress: bytes => { record.received = bytes; } });
+    record.status = 'done'; record.received = file.size;
+    uploadFiles.delete(record.id);
+    return result;
+  } catch (error) {
+    record.status = cancelling.has(record.id) ? 'cancelled' : controller.signal.aborted ? 'paused' : 'failed';
+    record.error = controller.signal.aborted ? '' : error instanceof Error ? error.message : '上传失败';
+    if (!controller.signal.aborted) throw error;
+  } finally {
+    activeUploads.delete(record.id);
+    if (cancelling.delete(record.id) && record.status !== 'done') {
+      await discardUpload(record.id); uploadFiles.delete(record.id);
+      transferRecords.value = transferRecords.value.filter(row => row.id !== record.id);
+    }
+  }
+}
+export async function startDriveUpload(file: File, folderId: string | null) {
+  await transferScope();
+  const record: TransferRecord = { id: crypto.randomUUID(), fileName: file.name, mimeType: file.type, fileSize: file.size, ownerType: 'PERSONAL_FILE', folderId, createdAt: Date.now(), direction: 'upload', status: 'pending' };
+  transferRecords.value.unshift(record);
+  return runUpload(transferRecords.value[0], file, true);
+}
+export async function controlTransfer(record: TransferRecord, action: 'pause' | 'resume' | 'cancel') {
+  const context = await transferScope();
+  if (record.direction === 'download') {
+    if (!context) throw new Error('下载记录不可用');
+    await window.workforceDesktop!.controlDownload(context, record.id, action);
+    await refreshTransfers(); return;
+  }
+  if (action === 'pause') activeUploads.get(record.id)?.abort();
+  else if (action === 'cancel') {
+    // 等待上传退出后再丢弃暂存，避免状态回写重新生成已删除的记录。
+    const controller = activeUploads.get(record.id);
+    if (controller) { cancelling.add(record.id); controller.abort(); return; }
+    await discardUpload(record.id); uploadFiles.delete(record.id);
+    transferRecords.value = transferRecords.value.filter(row => row.id !== record.id);
+  } else {
+    if (activeUploads.has(record.id)) return;
+    const file = uploadFiles.get(record.id);
+    if (file) return runUpload(record, file, true);
+    return retryUpload(record.id);
+  }
+}
+export async function clearCompletedTransfers() {
+  const context = await transferScope();
+  for (const row of transferRecords.value.filter(row => row.status === 'done' || row.status === 'cancelled')) {
+    if (row.direction === 'upload') await discardUpload(row.id);
+    else if (context) await window.workforceDesktop!.discardDownload(context, row.id);
+  }
+  transferRecords.value = transferRecords.value.filter(row => row.status !== 'done' && row.status !== 'cancelled');
 }
 export async function uploads() { const context = await currentContext(); return context ? window.workforceDesktop!.uploads(context) : []; }
 export async function retryUpload(id: string) {
   const context = await currentContext(); if (!context) return;
   const record = await window.workforceDesktop!.readUpload(context, id);
   const file = new File([new Uint8Array(record.bytes)], record.fileName, { type: record.mimeType });
+  const visible = transferRecords.value.find(row => row.id === id);
+  if (visible) return runUpload(visible, file, false);
   return uploadEmployeeFile({ file, ownerType: record.ownerType, ownerId: record.ownerId, folderId: record.folderId, transferId: id, taskId: record.taskId, conversationId: record.conversationId });
 }
 export async function discardUpload(id: string) { const context = await currentContext(); if (context) await window.workforceDesktop!.discardUpload(context, id); }

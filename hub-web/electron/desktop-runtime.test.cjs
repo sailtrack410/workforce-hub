@@ -103,6 +103,7 @@ test('原生目录选择写入配置，实际下载事件使用该目录，后�
   const r = await runtime();
   try {
     assert.equal((await r.invoke('settings:choose-download-directory')).downloadDirectory, r.dir);
+    await r.invoke('cache:bind-account'); const context = await r.invoke('cache:context');
     r.invoke('desktop:download', '/api/employee/files/download/fixture');
     assert.equal(r.downloads[0], 'http://127.0.0.1:5174/api/employee/files/download/fixture');
     assert.throws(() => r.invoke('desktop:download', 'file:///etc/passwd'), /下载地址/);
@@ -110,9 +111,12 @@ test('原生目录选择写入配置，实际下载事件使用该目录，后�
     assert.throws(() => r.invoke('settings:update', { launchAtLogin: true }), /安装版/);
     const first = new EventEmitter(); Object.assign(first, { getFilename: () => 'report.txt', setSavePath: (value) => { first.target = value; } });
     const second = new EventEmitter(); Object.assign(second, { getFilename: () => 'report.txt', setSavePath: (value) => { second.target = value; } });
+    for (const item of [first, second]) Object.assign(item, { getURLChain: () => ['http://127.0.0.1:5174/api/employee/files/download/fixture'], getURL: () => '', getSavePath: () => item.target, getTotalBytes: () => 100, getReceivedBytes: () => 25, isPaused: () => false, cancel: () => item.emit('done', {}, 'cancelled') });
     r.session.emit('will-download', {}, first); r.session.emit('will-download', {}, second);
     assert.equal(first.target, path.join(r.dir, 'report.txt'));
     assert.equal(second.target, path.join(r.dir, 'report (1).txt'));
+    assert.equal(r.invoke('downloads:list', context).length, 2);
+    assert.equal(r.invoke('transfers:list', context).length, 0);
     r.invoke('settings:update', { closeBehavior: 'background' });
     let prevented = false;
     r.win.emit('close', { preventDefault: () => { prevented = true; } });

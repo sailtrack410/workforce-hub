@@ -300,6 +300,8 @@ export interface EmployeeFileResponse {
   folderId?: EntityId | null;
   uploaderName?: string | null;
   createdAt?: string | null;
+  updatedAt?: string | null;
+  deletedAt?: string | null;
 }
 export interface EmployeeFileFolderResponse {
   folderId: EntityId;
@@ -318,6 +320,12 @@ export interface FileTrashResponse {
   attachmentRefId: EntityId;
   deletedAt?: string | null;
   purgeAfter?: string | null;
+}
+export interface FileQuotaResponse {
+  personalQuotaBytes: number;
+  personalUsedBytes: number;
+  uploadWritable: boolean;
+  blockReason?: string | null;
 }
 
 /* ---------- 批次⑫ 联调新增（2026-10-15 后端已实现） ---------- */

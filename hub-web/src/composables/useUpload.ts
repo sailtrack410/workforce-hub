@@ -11,14 +11,32 @@ async function sha256Hex(file: File): Promise<string> {
   return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function putObject(ticket: Awaited<ReturnType<typeof fileApi.createUploadTicket>>, file: File): Promise<void> {
+async function putObject(ticket: Awaited<ReturnType<typeof fileApi.createUploadTicket>>, file: File, signal?: AbortSignal, onProgress?: (bytes: number) => void): Promise<void> {
   const headers: Record<string, string> = { ...(ticket.headers ?? {}) };
   if (!headers['Content-Type'] && !headers['content-type']) {
     headers['Content-Type'] = file.type || 'application/octet-stream';
   }
   let response: Response;
-  if (/^https?:\/\//i.test(ticket.uploadUrl!)) {
-    response = await fetch(ticket.uploadUrl!, { method: 'PUT', headers, body: file });
+  if (onProgress && (/^https?:\/\//i.test(ticket.uploadUrl!) || !window.workforceDesktop)) {
+    await new Promise<void>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      const remote = /^https?:\/\//i.test(ticket.uploadUrl!);
+      xhr.open('PUT', remote ? ticket.uploadUrl! : '/__employee-local-upload');
+      if (!remote) { xhr.withCredentials = true; xhr.setRequestHeader('X-Upload-Path', ticket.uploadUrl!); }
+      for (const [key, value] of Object.entries(headers)) xhr.setRequestHeader(key, value);
+      const abort = () => xhr.abort();
+      xhr.upload.onprogress = event => onProgress(event.loaded);
+      const finish = (error?: Error) => { signal?.removeEventListener('abort', abort); error ? reject(error) : resolve(); };
+      xhr.onload = () => finish(xhr.status >= 200 && xhr.status < 300 ? undefined : new Error('文件上传失败'));
+      xhr.onerror = () => finish(new Error('网络连接中断'));
+      xhr.onabort = () => finish(new DOMException('上传已暂停', 'AbortError'));
+      signal?.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted) { finish(signal.reason); return; }
+      xhr.send(file);
+    });
+    return;
+  } else if (/^https?:\/\//i.test(ticket.uploadUrl!)) {
+    response = await fetch(ticket.uploadUrl!, { method: 'PUT', headers, body: file, signal });
   } else {
     if (window.workforceDesktop) {
       // LOCAL 文件由 Electron 写入票据指定目录，再由服务端确认大小与哈希。
@@ -36,6 +54,7 @@ async function putObject(ticket: Awaited<ReturnType<typeof fileApi.createUploadT
   if (!response.ok) {
     throw new Error(await response.text().catch(() => '') || '文件上传失败');
   }
+  onProgress?.(file.size);
 }
 
 // 通用员工端上传（云空间/IM 共用流程）
@@ -47,17 +66,21 @@ export async function uploadEmployeeFile(request: {
   transferId?: string;
   taskId?: string;
   conversationId?: string;
+  stage?: boolean;
+  signal?: AbortSignal;
+  onProgress?: (bytes: number) => void;
 }): Promise<{ attachmentRefId: EntityId; message?: ImMessageResponse; profile?: OrgUserDetailResponse }> {
   const context = await currentContext();
   const user = useSessionStore().user;
   const transferId = request.transferId || crypto.randomUUID();
-  if (context && !request.transferId) {
+  if (context && (!request.transferId || request.stage)) {
     await window.workforceDesktop!.stageUpload(context, transferId, [...new Uint8Array(await request.file.arrayBuffer())], {
       id: transferId, fileName: request.file.name, mimeType: request.file.type, fileSize: request.file.size,
       ownerType: request.ownerType, ownerId: request.ownerId, folderId: request.folderId, taskId: request.taskId, conversationId: request.conversationId,
     });
   }
   try {
+    request.signal?.throwIfAborted();
     const result = await performUpload(request, transferId);
     if (useSessionStore().user !== user || await currentContext() !== context) throw new Error('登录状态已变化');
     const profile = request.ownerType === 'USER_AVATAR' ? await orgApi.updateProfile({ avatarAttachmentRefId: result.attachmentRefId }) : undefined;
@@ -71,13 +94,14 @@ export async function uploadEmployeeFile(request: {
     if (context) await window.workforceDesktop!.uploadStatus(context, transferId, 'done');
     return { ...result, message, profile };
   } catch (error) {
-    if (context) await window.workforceDesktop!.uploadStatus(context, transferId, 'failed').catch(() => undefined);
+    if (context) await window.workforceDesktop!.uploadStatus(context, transferId, request.signal?.aborted ? 'paused' : 'failed').catch(() => undefined);
     throw error;
   }
 }
-async function performUpload(request: { file: File; ownerType: string; ownerId?: EntityId | null; folderId?: EntityId | null }, clientRequestId: string): Promise<{ attachmentRefId: EntityId }> {
+async function performUpload(request: { file: File; ownerType: string; ownerId?: EntityId | null; folderId?: EntityId | null; signal?: AbortSignal; onProgress?: (bytes: number) => void }, clientRequestId: string): Promise<{ attachmentRefId: EntityId }> {
   const { file, ownerType, ownerId = null, folderId = null } = request;
   const contentSha256 = await sha256Hex(file);
+  request.signal?.throwIfAborted();
   const ticket = await fileApi.createUploadTicket({
     ownerType,
     ownerId,
@@ -89,6 +113,8 @@ async function performUpload(request: { file: File; ownerType: string; ownerId?:
     clientRequestId,
   });
 
+  request.signal?.throwIfAborted();
+
   // 秒传命中
   if (ticket.deduplicated && ticket.attachmentRefId) {
     return { attachmentRefId: ticket.attachmentRefId };
@@ -97,7 +123,8 @@ async function performUpload(request: { file: File; ownerType: string; ownerId?:
     throw new Error('上传地址不可用');
   }
 
-  await putObject(ticket, file);
+  await putObject(ticket, file, request.signal, request.onProgress);
+  request.signal?.throwIfAborted();
 
   const confirmed = await fileApi.confirmUpload({
     uploadTicketId: ticket.uploadTicketId,

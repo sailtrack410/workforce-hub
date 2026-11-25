@@ -9,6 +9,7 @@ const { LocalStore } = require('./local-store.cjs');
 const { Diagnostics } = require('./diagnostics.cjs');
 const { AssetCache } = require('./asset-cache.cjs');
 const { Transfers } = require('./transfers.cjs');
+const { Downloads } = require('./downloads.cjs');
 const { dueReminders } = require('./reminders.cjs');
 const { createHash, randomUUID } = require('node:crypto');
 
@@ -35,6 +36,8 @@ let accountGeneration = 0;
 let diagnostics;
 let assets;
 let transfers;
+let downloads;
+const pendingDownloads = new Map();
 let reminderTimer;
 let remindersOffline = false;
 const notifications = new Map();
@@ -58,7 +61,7 @@ async function bindCacheAccount() {
       if (envelope.code !== 0 || user?.userId == null) throw new Error('会话无效');
       if (generation !== accountGeneration) return null;
       const scope = createHash('sha256').update(`${backendOrigin}\n${user.tenantId ?? 'default'}\n${user.userId}`).digest('hex');
-      if (activeAccount?.scope !== scope) cacheContext = randomUUID();
+      if (activeAccount?.scope !== scope) { downloads?.cancelAll(); pendingDownloads.clear(); cacheContext = randomUUID(); }
       activeAccount = { scope, user, verifiedAt: Date.now() };
       localStore.meta('account:' + backendOrigin, activeAccount);
       return { user, offline: false };
@@ -66,7 +69,7 @@ async function bindCacheAccount() {
       if (generation !== accountGeneration) return null;
       const saved = localStore.meta('account:' + backendOrigin);
       if (!saved || Date.now() - saved.verifiedAt > SESSION_MAX_AGE_SECONDS * 1000) return null;
-      if (activeAccount?.scope !== saved.scope) cacheContext = randomUUID();
+      if (activeAccount?.scope !== saved.scope) { downloads?.cancelAll(); pendingDownloads.clear(); cacheContext = randomUUID(); }
       activeAccount = saved;
       return { user: saved.user, offline: true };
     }
@@ -193,11 +196,21 @@ app.whenReady().then(async () => {
   diagnostics.write('info', 'app-start', app.getVersion?.() || 'development');
   assets = new AssetCache(path.join(app.getPath('userData'), 'asset-cache'));
   transfers = new Transfers(path.join(app.getPath('userData'), 'transfers'));
+  downloads = new Downloads(transfers);
   handle('transfers:stage', (_event, context, id, bytes, metadata) => transfers.stage(requireCache(context), id, bytes, metadata));
-  handle('transfers:list', (_event, context) => transfers.list(requireCache(context)));
+  handle('transfers:list', (_event, context) => transfers.list(requireCache(context)).filter(row => row.direction !== 'download'));
   handle('transfers:read', (_event, context, id) => transfers.read(requireCache(context), id));
   handle('transfers:status', (_event, context, id, status) => transfers.status(requireCache(context), id, status));
   handle('transfers:discard', (_event, context, id) => transfers.discard(requireCache(context), id));
+  handle('downloads:list', (_event, context) => downloads.list(requireCache(context)));
+  handle('downloads:control', (_event, context, id, action) => downloads.control(requireCache(context), id, action));
+  handle('downloads:discard', (_event, context, id) => downloads.discard(requireCache(context), id));
+  handle('downloads:open', async (_event, context, id, location) => {
+    const target = downloads.completed(requireCache(context), id);
+    if (!fs.existsSync(target)) throw new Error('下载文件已移动或删除');
+    if (location) shell.showItemInFolder(target);
+    else { const error = await shell.openPath(target); if (error) throw new Error('文件打开失败'); }
+  });
   localStore = new LocalStore(path.join(app.getPath('userData'), 'local.sqlite'));
   if (localStore.recovered) diagnostics.write('warn', 'local-database-recovered', '原文件已隔离保留');
   process.on?.('uncaughtExceptionMonitor', (error) => diagnostics.write('error', 'uncaught-exception', error.name));
@@ -246,6 +259,7 @@ app.whenReady().then(async () => {
   handle('cache:context', async () => { if (!activeAccount) await bindCacheAccount(); return cacheContext ?? null; });
   handle('cache:logout', async () => {
     accountGeneration++;
+    downloads.cancelAll(); pendingDownloads.clear();
     activeAccount = undefined; cacheContext = undefined; localStore.meta('account:' + backendOrigin, null);
     for (const n of notifications.values()) n.close(); notifications.clear(); notified.clear();
     const cookies = require('electron').session.defaultSession.cookies;
@@ -281,6 +295,11 @@ app.whenReady().then(async () => {
       downloadPaths.add(target);
       item.once('done', () => downloadPaths.delete(target));
       item.setSavePath(target);
+      const url = item.getURLChain()[0] || item.getURL();
+      const pending = pendingDownloads.get(url)?.shift();
+      if (!pendingDownloads.get(url)?.length) pendingDownloads.delete(url);
+      if (pending && pending.scope !== activeAccount?.scope) { item.cancel(); return; }
+      if (activeAccount) downloads.attach(activeAccount.scope, item, pending?.metadata);
     }
     catch { item.cancel(); dialog.showErrorBox('下载失败', '下载目录不可写，请在设置中更改目录'); }
   });
@@ -339,10 +358,16 @@ app.whenReady().then(async () => {
   }
   handle('reminders:check', (_event, context, offline) => { requireCache(context); remindersOffline = offline === true; checkReminders(); });
   reminderTimer = setInterval(checkReminders, 30000); reminderTimer.unref();
-  handle('desktop:download', (event, rawUrl) => {
+  handle('desktop:download', (event, rawUrl, metadata) => {
     const url = new URL(rawUrl, mainWindow.webContents.getURL());
     const origin = new URL(mainWindow.webContents.getURL()).origin;
     if (!['http:', 'https:'].includes(url.protocol) || url.origin !== origin) throw new Error('下载地址无效');
+    if (!/^\/api\/employee\/(files|im\/attachments|workflow\/attachments)\/download\//.test(url.pathname)) throw new Error('下载地址无效');
+    if (activeAccount) {
+      const queue = pendingDownloads.get(url.href) || [];
+      queue.push({ scope: activeAccount.scope, metadata: metadata && /^\d+$/.test(String(metadata.attachmentRefId)) ? { attachmentRefId: String(metadata.attachmentRefId) } : {} });
+      pendingDownloads.set(url.href, queue);
+    }
     event.sender.downloadURL(url.href, { headers: { 'X-Workforce-Client': 'desktop' } });
   });
   store = new MessageStore(path.join(app.getPath('userData'), 'messages.sqlite'));
