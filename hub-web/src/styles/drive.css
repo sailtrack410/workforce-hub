@@ -114,6 +114,22 @@
 .dv-detail dd { overflow-wrap: anywhere; }
 .dv-error { display: flex; align-items: center; gap: 12px; color: var(--hw-red); font-size: 13px; margin-bottom: 12px; }
 .dv-state { padding: 48px 0; color: var(--hw-tertiary); text-align: center; }
+.dv-upload-form { width: min(560px, calc(100vw - 80px)); gap: 20px; }
+.dv-upload-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.dv-upload-head > div { min-width: 0; }
+.dv-upload-head .dv-upload-path { margin-top: 4px; color: var(--hw-tertiary); font-size: 12px; overflow-wrap: anywhere; }
+.dv-dropzone { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; min-height: 196px; padding: 24px; border: 1px dashed var(--hw-control-border); border-radius: var(--hw-radius-panel); background: var(--hw-inner); transition: border-color var(--hw-duration-fast), background var(--hw-duration-fast); }
+.dv-dropzone.dragging { border-color: var(--hw-primary); background: var(--hw-todo-blue); }
+.dv-dropzone > strong { color: var(--hw-secondary); font-size: 14px; line-height: 22px; font-weight: 500; }
+.dv-upload-mark { display: grid; place-items: center; width: 48px; height: 48px; border-radius: var(--hw-radius-panel); color: var(--hw-primary); background: var(--hw-todo-blue); }
+.dv-upload-count { display: flex; justify-content: space-between; gap: 16px; margin-bottom: 8px; color: var(--hw-tertiary); font-size: 12px; }
+.dv-upload-list { list-style: none; max-height: min(240px, 28vh); overflow-y: auto; border-top: 1px solid var(--hw-border); }
+.dv-upload-list li { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 8px 0; border-bottom: 1px solid var(--hw-border); }
+.dv-upload-file { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.dv-upload-file strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--hw-ink); font-size: 13px; font-weight: 500; }
+.dv-upload-file small { color: var(--hw-tertiary); font-size: 12px; }
+.dv-upload-form .dv-upload-error { color: var(--hw-red); font-size: 13px; }
+.dv-upload-footer { padding-top: 16px; border-top: 1px solid var(--hw-border); }
 .dv-spinning { animation: dv-spin 1s linear infinite; }
 @keyframes dv-spin { to { transform: rotate(360deg); } }
 @media (max-width: 1150px) {

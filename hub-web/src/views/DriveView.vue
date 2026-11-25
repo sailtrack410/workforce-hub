@@ -4,8 +4,8 @@ import { downloadFile } from '@/services/download';
  * 我的云空间：文件/文件夹浏览、搜索、类型筛选、上传、新建文件夹、下载、删除。
  * 分享暂无后端接口，按钮 toast 占位。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
-import { ArrowLeft, ArrowLeftRight, ChevronDown, ChevronRight, Clock3, Download, FileText, Folder, FolderOpen, Grid2X2, Info, List, MoreHorizontal, PanelLeftClose, RefreshCw, Search, Star, Trash2, Upload } from 'lucide-vue-next';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { ArrowLeft, ArrowLeftRight, ChevronDown, ChevronRight, Clock3, Download, FileText, Folder, FolderOpen, Grid2X2, Info, List, MoreHorizontal, PanelLeftClose, RefreshCw, Search, Star, Trash2, Upload, X } from 'lucide-vue-next';
 import { fileApi } from '@/api';
 import type { EmployeeFileFolderResponse, EmployeeFileResponse, FileQuotaResponse } from '@/api/types';
 import { useToast } from '@/composables/useToast';
@@ -41,6 +41,13 @@ const moving = ref<EmployeeFileResponse[]>([]);
 const targetFolder = ref('');
 const detail = ref<EmployeeFileResponse | null>(null);
 const uploadInput = ref<HTMLInputElement | null>(null);
+const uploadTrigger = ref<InstanceType<typeof HubButton> | null>(null);
+const uploadChoose = ref<InstanceType<typeof HubButton> | null>(null);
+const showUpload = ref(false);
+const uploadFiles = ref<File[]>([]);
+const uploadFolderId = ref<string | null>(null);
+const uploadFolderPath = ref('我的文件');
+const dragDepth = ref(0);
 const menu = ref<{ file: EmployeeFileResponse; x: number; y: number } | null>(null);
 const transferTab = ref<'all' | 'upload' | 'download'>('all');
 const transferBusy = ref<string[]>([]);
@@ -54,6 +61,8 @@ const sections = [
 ] as const;
 const title = computed(() => section.value === 'files' ? browser.value?.breadcrumbs.at(-1)?.folderName || '我的文件' : sections.find(item => item.id === section.value)?.label);
 const canUpload = computed(() => section.value === 'files' && quota.value?.uploadWritable !== false);
+const uploadTotal = computed(() => uploadFiles.value.reduce((bytes, file) => bytes + file.size, 0));
+const uploadError = computed(() => quota.value?.uploadWritable === false ? quota.value.blockReason || '当前不可上传' : quota.value && uploadTotal.value > quota.value.personalQuotaBytes - quota.value.personalUsedBytes ? '所选文件超出剩余存储空间' : '');
 const tree = computed(() => {
   const result: { folder: EmployeeFileFolderResponse; depth: number; children: boolean }[] = [];
   const visited = new Set<string>();
@@ -131,10 +140,51 @@ function openMenu(file: EmployeeFileResponse, event: MouseEvent) {
 }
 function closeMenu() { menu.value = null; }
 function escape(event: KeyboardEvent) { if (event.key === 'Escape') closeMenu(); }
-async function submitUpload(event: Event) {
+async function openUpload() {
+  if (!canUpload.value || loading.value) return;
+  uploadFiles.value = []; dragDepth.value = 0;
+  uploadFolderId.value = currentFolderId.value;
+  uploadFolderPath.value = ['我的文件', ...(browser.value?.breadcrumbs.map(folder => folder.folderName) ?? [])].join(' / ');
+  showUpload.value = true;
+  await nextTick(); uploadChoose.value?.$el.focus();
+}
+async function closeUpload() {
+  showUpload.value = false; uploadFiles.value = []; dragDepth.value = 0;
+  await nextTick(); uploadTrigger.value?.$el.focus();
+}
+function addUploadFiles(files: File[]) {
+  const existing = new Set(uploadFiles.value.map(file => `${file.name}:${file.size}:${file.lastModified}`));
+  for (const file of files) {
+    if (!file.size) { showToast(`「${file.name}」为空文件`); continue; }
+    if (desktop && file.size > 128 * 1024 * 1024) { showToast(`「${file.name}」超过单文件 128 MB 限制`); continue; }
+    if (file.name.length > 256) { showToast('文件名不能超过 256 个字符'); continue; }
+    const key = `${file.name}:${file.size}:${file.lastModified}`;
+    if (existing.has(key)) continue;
+    existing.add(key); uploadFiles.value.push(file);
+  }
+}
+function onSelectFiles(event: Event) {
   const input = event.target as HTMLInputElement;
-  const picked = [...(input.files ?? [])]; input.value = '';
-  const folder = currentFolderId.value;
+  addUploadFiles([...(input.files ?? [])]); input.value = '';
+}
+function onDropFiles(event: DragEvent) {
+  dragDepth.value = 0;
+  if ([...(event.dataTransfer?.items ?? [])].some(item => item.webkitGetAsEntry?.()?.isDirectory)) {
+    showToast('不支持上传文件夹'); return;
+  }
+  addUploadFiles([...(event.dataTransfer?.files ?? [])]);
+}
+function trapUploadFocus(event: KeyboardEvent) {
+  if (event.key !== 'Tab') return;
+  const buttons = [...(event.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
+  const first = buttons[0], last = buttons.at(-1);
+  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+}
+async function submitUpload() {
+  if (!showUpload.value || !uploadFiles.value.length || uploadError.value) return;
+  const picked = [...uploadFiles.value], folder = uploadFolderId.value;
+  await closeUpload();
   await Promise.all(picked.map(async file => {
     try { await startDriveUpload(file, folder); } catch (cause) { fail(cause, '上传失败'); }
   }));
@@ -227,7 +277,7 @@ onBeforeUnmount(() => { window.clearInterval(poll); document.removeEventListener
       <div v-if="quota" class="dv-storage"><span>存储空间</span><strong>{{ formatSize(quota.personalUsedBytes) }} / {{ formatSize(quota.personalQuotaBytes) }}</strong><progress :value="quotaPercent" max="100" aria-label="存储空间使用率" /></div>
     </aside>
     <main class="dv-main">
-      <header class="dv-head"><button v-if="!sidebarOpen" class="dv-icon" title="展开目录" aria-label="展开目录" @click="sidebarOpen = true"><List :size="18" /></button><h1>{{ title }}</h1><span v-if="section !== 'transfers' && browser" class="dv-count">{{ count }} 项</span><span class="dv-spacer" /><template v-if="section === 'files'"><HubButton :disabled="loading" @click="showFolder = true">新建文件夹</HubButton><HubButton variant="primary" :disabled="!canUpload || loading" :title="quota?.blockReason || undefined" @click="uploadInput?.click()"><Upload :size="16" />上传文件</HubButton></template><HubButton v-if="section === 'transfers' && desktop" @click="openDownloads"><FolderOpen :size="16" />打开下载目录</HubButton><input ref="uploadInput" class="dv-hidden" type="file" multiple aria-label="选择上传文件" @change="submitUpload" /></header>
+      <header class="dv-head"><button v-if="!sidebarOpen" class="dv-icon" title="展开目录" aria-label="展开目录" @click="sidebarOpen = true"><List :size="18" /></button><h1>{{ title }}</h1><span v-if="section !== 'transfers' && browser" class="dv-count">{{ count }} 项</span><span class="dv-spacer" /><template v-if="section === 'files'"><HubButton :disabled="loading" @click="showFolder = true">新建文件夹</HubButton><HubButton ref="uploadTrigger" variant="primary" :disabled="!canUpload || loading" :title="quota?.blockReason || undefined" @click="openUpload"><Upload :size="16" />上传文件</HubButton></template><HubButton v-if="section === 'transfers' && desktop" @click="openDownloads"><FolderOpen :size="16" />打开下载目录</HubButton></header>
       <template v-if="section !== 'transfers'">
         <nav class="dv-crumbs" aria-label="目录路径"><button class="dv-icon" :disabled="section === 'files' && !currentFolderId || loading" title="返回上级" aria-label="返回上级" @click="back"><ArrowLeft :size="16" /></button><button @click="navigate(null)">我的文件</button><template v-if="section === 'files'"><template v-for="crumb in browser?.breadcrumbs" :key="String(crumb.folderId)"><ChevronRight :size="14" /><button :aria-current="String(crumb.folderId) === currentFolderId ? 'page' : undefined" @click="navigate(String(crumb.folderId))">{{ crumb.folderName }}</button></template></template><template v-else><ChevronRight :size="14" /><span>{{ title }}</span></template><span class="dv-spacer" /><button class="dv-icon" :disabled="loading" title="刷新" aria-label="刷新" @click="refresh"><RefreshCw :size="16" :class="{ 'dv-spinning': loading }" /></button></nav>
         <div class="dv-toolbar">
@@ -253,6 +303,32 @@ onBeforeUnmount(() => { window.clearInterval(poll); document.removeEventListener
       </template>
     </main>
     <Teleport to="body"><div v-if="menu" class="dv-menu" role="menu" :style="{ left: `${menu.x}px`, top: `${menu.y}px` }" @click.stop><template v-if="section !== 'trash'"><button role="menuitem" @click="download(menu.file)"><Download :size="15" />下载</button><button role="menuitem" @click="favorite(menu.file)"><Star :size="15" />{{ favorites.includes(String(menu.file.attachmentRefId)) ? '取消收藏' : '收藏' }}</button><button role="menuitem" @click="moving = [menu.file]; targetFolder = currentFolderId || ''; closeMenu()"><Folder :size="15" />移动</button><button role="menuitem" @click="inspect(menu.file)"><Info :size="15" />详情</button><button role="menuitem" class="dv-danger" @click="deleting = [menu.file]; closeMenu()"><Trash2 :size="15" />删除</button></template><button v-else role="menuitem" @click="batchAction('restore', [menu.file]); closeMenu()"><RefreshCw :size="15" />恢复</button></div></Teleport>
+    <HubDialog v-if="showUpload" title-id="dv-upload-title" @close="closeUpload">
+      <form class="dv-form dv-upload-form" @submit.prevent="submitUpload" @keydown="trapUploadFocus">
+        <header class="dv-upload-head">
+          <div><h2 id="dv-upload-title">上传文件</h2><p class="dv-upload-path" :title="uploadFolderPath">上传至 {{ uploadFolderPath }}</p></div>
+          <button class="dv-icon" type="button" aria-label="关闭上传" title="关闭上传" @click="closeUpload"><X :size="18" /></button>
+        </header>
+        <div class="dv-dropzone" :class="{ dragging: dragDepth > 0 }" @dragenter.prevent="dragDepth++" @dragover.prevent @dragleave.prevent="dragDepth = Math.max(0, dragDepth - 1)" @drop.prevent="onDropFiles">
+          <span class="dv-upload-mark"><Upload :size="26" /></span>
+          <strong>{{ dragDepth ? '松开即可添加文件' : '拖拽文件到此处' }}</strong>
+          <HubButton ref="uploadChoose" type="button" @click="uploadInput?.click()">{{ uploadFiles.length ? '继续添加' : '选择文件' }}</HubButton>
+          <input ref="uploadInput" class="dv-hidden" type="file" hidden multiple tabindex="-1" aria-label="选择上传文件" @change="onSelectFiles" />
+        </div>
+        <section v-if="uploadFiles.length" class="dv-upload-queue" aria-label="待上传文件">
+          <div class="dv-upload-count"><span>已选择 {{ uploadFiles.length }} 个文件</span><span>{{ formatSize(uploadTotal) }}</span></div>
+          <ul class="dv-upload-list">
+            <li v-for="(file, index) in uploadFiles" :key="`${file.name}:${file.size}:${file.lastModified}`">
+              <span class="dv-file-badge" :class="`dv-badge-${fileKind({ displayName: file.name, mimeType: file.type, attachmentRefId: '' }).tone}`"><FileText :size="18" /></span>
+              <span class="dv-upload-file"><strong :title="file.name">{{ file.name }}</strong><small>{{ formatSize(file.size) }}</small></span>
+              <button class="dv-icon" type="button" :aria-label="`移除${file.name}`" :title="`移除${file.name}`" @click="uploadFiles.splice(index, 1)"><X :size="16" /></button>
+            </li>
+          </ul>
+        </section>
+        <p v-if="uploadError" class="dv-upload-error" role="alert">{{ uploadError }}</p>
+        <footer class="dv-form-actions dv-upload-footer"><HubButton type="button" @click="closeUpload">取消</HubButton><HubButton variant="primary" type="submit" :disabled="!uploadFiles.length || !!uploadError">开始上传<span v-if="uploadFiles.length">（{{ uploadFiles.length }}）</span></HubButton></footer>
+      </form>
+    </HubDialog>
     <HubDialog v-if="showFolder" :lock="saving" title-id="dv-folder-title" @close="showFolder = false"><form class="dv-form" @submit.prevent="submitFolder"><h2 id="dv-folder-title">新建文件夹</h2><label>名称<input v-model="folderName" autofocus maxlength="128" placeholder="文件夹名称" /></label><div class="dv-form-actions"><HubButton :disabled="saving" @click="showFolder = false">取消</HubButton><HubButton variant="primary" type="submit" :disabled="saving">{{ saving ? '创建中…' : '创建' }}</HubButton></div></form></HubDialog>
     <HubDialog v-if="moving.length" :lock="saving" title-id="dv-move-title" @close="moving = []"><form class="dv-form" @submit.prevent="batchAction('move', moving)"><h2 id="dv-move-title">移动 {{ moving.length }} 个文件</h2><label>目标文件夹<select v-model="targetFolder"><option value="">我的文件</option><option v-for="folder in allFolders" :key="String(folder.folderId)" :value="String(folder.folderId)">{{ folder.folderName }}</option></select></label><div class="dv-form-actions"><HubButton :disabled="saving" @click="moving = []">取消</HubButton><HubButton variant="primary" type="submit" :disabled="saving">{{ saving ? '移动中…' : '移动' }}</HubButton></div></form></HubDialog>
     <HubDialog v-if="deleting.length" :lock="saving" title-id="dv-delete-title" @close="deleting = []"><div class="dv-form"><h2 id="dv-delete-title">删除文件</h2><p>确定将{{ deleting.length === 1 ? `「${deleting[0]!.displayName}」` : `所选 ${deleting.length} 个文件` }}移入回收站？</p><div class="dv-form-actions"><HubButton :disabled="saving" @click="deleting = []">取消</HubButton><HubButton variant="danger" :disabled="saving" @click="batchAction('delete', deleting)">{{ saving ? '删除中…' : '删除' }}</HubButton></div></div></HubDialog>
