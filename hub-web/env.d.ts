@@ -32,7 +32,11 @@ interface WorkforceDesktopBridge {
   chooseDownloadDirectory(): Promise<import('./src/services/preferences').DesktopSettings>;
   notify(payload: { id: string; title: string; body: string; route: string }): Promise<boolean>;
   dismissNotifications(): Promise<void>;
-  download(url: string): Promise<void>;
+  download(url: string, metadata?: { attachmentRefId: string }): Promise<void>;
+  downloads(context: string): Promise<import('./src/services/transfers').TransferRecord[]>;
+  controlDownload(context: string, id: string, action: 'pause' | 'resume' | 'cancel'): Promise<void>;
+  discardDownload(context: string, id: string): Promise<void>;
+  openDownload(context: string, id: string, location: boolean): Promise<void>;
   onNavigate(callback: (route: string) => void): () => void;
   listMessages(userId: string, conversationId: string, options?: { beforeSeq?: number; size?: number }, context?: string): Promise<import('./src/api/types').ImMessageResponse[]>;
   saveMessages(userId: string, messages: import('./src/api/types').ImMessageResponse[]): Promise<void>;
