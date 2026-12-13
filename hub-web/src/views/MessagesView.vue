@@ -8,10 +8,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router';
 import { useRoute, useRouter } from 'vue-router';
 import {
-  AtSign, BellOff, BookUser, Check, ChevronDown, ChevronRight, Cloud, Download, FileText,
-  FolderOpen, Image, MessageSquare, MoreHorizontal,
+  AtSign, BellOff, BookUser, Check, ChevronDown, ChevronRight, Cloud, FileText,
+  Image, LogOut, MessageSquare, MoreHorizontal,
   PanelRightClose, PanelRightOpen, Paperclip, Pin, Plus, Search, Send,
-  UsersRound, X, Quote, Zap,
+  Trash2, UsersRound, X, Zap,
 } from 'lucide-vue-next';
 import HubAvatar from '@/components/base/HubAvatar.vue';
 import HubDialog from '@/components/base/HubDialog.vue';
@@ -27,7 +27,7 @@ import { useImStore, kindOf, lastMessageText } from '@/stores/im';
 import { getMessageScroll, saveMessageScroll, loadMessageScroll } from '@/stores/messageScroll';
 import { uploadImAttachment } from '@/composables/useUpload';
 import { downloadFile } from '@/services/download';
-import { currentContext } from '@/services/localData';
+import { currentContext, localStatus } from '@/services/localData';
 import { agentApi, contactsApi, fileApi, imApi } from '@/api';
 import type { AgentResponse, EmployeeFileResponse, EntityId, ImConversationSummaryResponse, ImGroupFileResponse, ImGroupNoticeResponse, ImMessageAttachment, ImMessageResponse } from '@/api/types';
 import { toMessageView, friendlyTime, TIME_DIVIDER_GAP, type MessageView } from '@/utils/message';
@@ -40,29 +40,48 @@ const router = useRouter();
 const { message: toastMessage, show: showToast } = useToast();
 
 /* ---------- 当前会话 ---------- */
+const listLoading = ref(true);
 const activeId = computed(() => String(route.params.conversationId ?? ''));
+
+/* 同步状态：放在消息窗口内，加载中用骨架屏占位，不在会话列表上方显示 */
+const syncVisible = computed(() => localStatus.offline || Boolean(localStatus.error) || localStatus.pending > 0);
+const syncLoading = computed(() => !localStatus.offline && !localStatus.error);
+const syncTone = computed(() => (localStatus.error ? 'error' : localStatus.offline ? 'offline' : 'syncing'));
+const syncText = computed(() => localStatus.error || (localStatus.offline ? '离线缓存' : '同步中'));
+const syncCachedAt = computed(() => (localStatus.cachedAt ? new Date(localStatus.cachedAt).toLocaleString('zh-CN', { hour12: false }) : ''));
 const activeConversation = computed<ImConversationSummaryResponse | null>(() =>
   im.conversations.find((c) => String(c.conversationId) === activeId.value) ?? null);
 const activeKind = computed(() => (activeConversation.value ? kindOf(activeConversation.value) : 'system'));
 const activeDetail = computed(() => (activeId.value ? im.detailsByConversation[activeId.value] ?? null : null));
 const groupMembers = computed(() => activeDetail.value?.members ?? []);
+/** 后端 senderName 可能为空：用会话成员或通讯录补真实姓名，避免消息上出现「成员」这种无信息文案 */
+function resolveSenderName(view: MessageView): string {
+  if (view.author && view.author !== '成员') return view.author;
+  const id = String(view.senderId ?? '');
+  if (!id) return view.author;
+  const member = groupMembers.value.find((m) => String(m.memberId) === id);
+  if (member?.displayName) return member.displayName;
+  const contact = session.contacts.find((c) => String(c.userId) === id);
+  return contact?.remarkName || contact?.name || view.author;
+}
+
 const activeMessages = computed<MessageView[]>(() =>
-  (activeId.value ? im.messagesByConversation[activeId.value] ?? [] : []).map((m) =>
-    toMessageView(m, session.user?.userId)),
+  (activeId.value ? im.messagesByConversation[activeId.value] ?? [] : []).map((m) => {
+    const view = toMessageView(m, session.user?.userId);
+    return { ...view, author: resolveSenderName(view) };
+  }),
 );
-const activeTitle = computed(() => {
-  const c = activeConversation.value;
-  if (!c) return '';
-  // #1 联调：优先用会话摘要的 memberCount，detail 成员数为兜底
-  const count = c.memberCount ?? activeDetail.value?.members?.length;
-  return count ? `${c.title}（${count}）` : c.title;
-});
+const activeTitle = computed(() => activeConversation.value?.title ?? '');
 const activeSubtitle = computed(() => {
   const c = activeConversation.value;
   if (!c) return '';
-  if (activeKind.value === 'agent') return wsConnected.value === false ? '连接已断开 · 正在尝试恢复' : '在线 · 已绑定知识库 · 平均响应 1 秒';
-  const kindText = { team: '群聊', agent: 'AI 助手', private: '私聊', system: '系统会话' }[activeKind.value];
-  return `${kindText}${wsConnected.value === false ? ' · 连接已断开' : ''}`;
+  if (wsConnected.value === false) return '连接已断开';
+  // 私聊不标注类型与人数：对方是谁由标题和头像表达，不需要文字解释
+  if (activeKind.value === 'team') {
+    const count = c.memberCount ?? activeDetail.value?.members?.length;
+    return count ? `${count} 人` : '';
+  }
+  return activeKind.value === 'agent' ? '在线' : '';
 });
 
 async function syncConversation(id: string) {
@@ -153,18 +172,45 @@ const visibleMessages = computed<MessageView[]>(() => {
 /* 时间分隔条（批次⑨）：首条必显示，后续间隔 >5 分钟才显示 */
 type StreamItem =
   | { type: 'time'; key: string; label: string }
-  | { type: 'msg'; key: string; message: MessageView };
+  | { type: 'unread'; key: string }
+  | { type: 'msg'; key: string; message: MessageView; head: boolean };
+
+/** 进入会话时记录已读位点，用于在第一条未读前插入分隔线 */
+const unreadFromSeq = ref<number | null>(null);
+function captureUnreadMark(id: string) {
+  const c = im.conversations.find((item) => String(item.conversationId) === String(id));
+  unreadFromSeq.value = c && c.unreadCount > 0 && c.lastReadSeq != null ? Number(c.lastReadSeq) : null;
+}
+
 const streamItems = computed<StreamItem[]>(() => {
   const items: StreamItem[] = [];
   let lastTime = 0;
+  let prev: MessageView | null = null;
+  let unreadMarked = false;
   for (const m of visibleMessages.value) {
     const t = m.sentAt ? new Date(m.sentAt).getTime() : 0;
-    if (!items.length || (t && t - lastTime > TIME_DIVIDER_GAP)) {
+    const divided = !items.length || Boolean(t && t - lastTime > TIME_DIVIDER_GAP);
+    if (divided) {
       const label = friendlyTime(m.sentAt);
       if (label) items.push({ type: 'time', key: `time-${m.id}`, label });
     }
+    if (!unreadMarked && unreadFromSeq.value !== null && m.seqNo > unreadFromSeq.value) {
+      items.push({ type: 'unread', key: `unread-${m.id}` });
+      unreadMarked = true;
+    }
+    // 分组：同人、同侧、5 分钟内、无卡片/系统消息打断 → 续接上一组，只在组首渲染头像与姓名
+    const head = !prev
+      || divided
+      || prev.side !== m.side
+      || prev.senderType !== m.senderType
+      || String(prev.senderId ?? '') !== String(m.senderId ?? '')
+      || prev.author !== m.author
+      || m.side === 'system'
+      || Boolean(m.knowledgeCard)
+      || Boolean(m.processCard);
+    items.push({ type: 'msg', key: m.id, message: m, head });
+    prev = m;
     if (t) lastTime = t;
-    items.push({ type: 'msg', key: m.id, message: m });
   }
   return items;
 });
@@ -305,7 +351,11 @@ function resolveQuote(id?: EntityId | null) {
 }
 function jumpToQuoted(id: string) {
   const el = messageStream.value?.querySelector(`[data-message-id="${id}"]`);
-  if (el instanceof HTMLElement) el.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
+  if (!(el instanceof HTMLElement)) return;
+  el.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
+  // 跳转后高亮 1.5s，背景由 --hw-sky 渐隐回透明
+  el.classList.add('im-row-flash');
+  window.setTimeout(() => el.classList.remove('im-row-flash'), 1500);
 }
 
 /* ---------- 发送 ---------- */
@@ -323,6 +373,7 @@ async function restoreDraft(id: string) {
   const value = context ? await window.workforceDesktop?.readDraft(context, `message:${id}`) : null;
   if (draftConversation !== id) return;
   restoringDraft = true; draft.value = typeof value === 'string' ? value : ''; restoringDraft = false;
+  void nextTick(resizeComposer);
 }
 const sending = computed(() => im.sending);
 
@@ -337,7 +388,9 @@ async function sendMessage() {
     draft.value = '';
     quotedMessage.value = null;
     mentionPanelUserIds.value = new Set();
+    unreadFromSeq.value = null;
     scrollToBottom();
+    void nextTick(resizeComposer);
   } catch (error) {
     showToast(error instanceof Error ? error.message : '消息发送失败');
   }
@@ -365,6 +418,17 @@ function onDraftInput(event: Event) {
   const value = (event.target as HTMLTextAreaElement).value;
   // 光标前刚输入 @ 且当前是群聊 → 弹出成员面板
   mentionPanelOpen.value = activeKind.value === 'team' && /@$/.test(value);
+  resizeComposer();
+}
+
+/* 输入区自适应：单行起步，逐行展开到 5 行后内部滚动 */
+const composerInput = ref<HTMLTextAreaElement | null>(null);
+const COMPOSER_MAX = 140;
+function resizeComposer() {
+  const el = composerInput.value;
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = `${Math.min(el.scrollHeight, COMPOSER_MAX)}px`;
 }
 function insertMention(member: { memberId: EntityId; displayName: string }) {
   draft.value = `${draft.value}${member.displayName} `;
@@ -1009,10 +1073,12 @@ onMounted(async () => {
   // 父应用壳可能在恢复会话；等待本次初始化收敛，不重复发起请求。
   if (!session.initialized) await session.loadCurrentUser();
   if (!session.isAuthenticated) {
+    listLoading.value = false;
     void router.replace({ name: 'login' });
     return;
   }
   await Promise.allSettled([im.loadConversations(), session.loadOrgProfile()]);
+  listLoading.value = false;
   if (activeId.value) im.selectConversation(activeId.value);
   if (activeId.value) await restoreDraft(activeId.value);
   const restoredId = resolveConversationId(
@@ -1026,6 +1092,7 @@ onMounted(async () => {
     if (!route.params.conversationId) {
       await router.replace({ name: 'messages-detail', params: { conversationId: restoredId } });
     } else {
+      captureUnreadMark(restoredId);
       await syncConversation(restoredId);
       restoreScrollPosition(restoredId, messageStream.value);
     }
@@ -1044,6 +1111,7 @@ watch(activeId, async (id) => {
   recordSearchOpen.value = false;
   detailOpen.value = false;
   if (id) {
+    captureUnreadMark(id);
     await syncConversation(id);
     restoreScrollPosition(id, messageStream.value);
   }
@@ -1072,14 +1140,25 @@ onBeforeUnmount(() => {
       </div>
       <label class="im-search"><Search :size="16" /><input v-model="keyword" type="search" aria-label="搜索会话" placeholder="搜索会话" /></label>
       <div class="im-conversations">
-        <button v-for="c in filteredConversations" :key="String(c.conversationId)" type="button" class="im-conv" :class="{ active: String(c.conversationId) === activeId }" @click="selectConversation(String(c.conversationId))">
-          <HubAvatar :label="c.title" :image="conversationAvatar(c)" size="md" :agent="kindOf(c) === 'agent'" />
-          <span class="im-conv-copy">
-            <span class="im-conv-top"><strong>{{ c.title }}<Pin v-if="c.pin" :size="12" class="im-pin-icon" /></strong><time>{{ conversationTime(c.lastMessageAt) }}</time></span>
-            <span class="im-conv-bottom"><small>{{ lastMessageText(c) }}<em v-if="c.memberCount" class="im-conv-count"> · {{ c.memberCount }}人</em></small><BellOff v-if="c.mute" :size="12" class="im-mute-icon" /><i v-if="c.unreadCount > 0" class="im-unread" :class="{ muted: c.mute }">{{ c.unreadCount > 99 ? '99+' : c.unreadCount }}</i></span>
-          </span>
-        </button>
-        <HubEmpty v-if="!filteredConversations.length" title="没有匹配的会话" :icon="MessageSquare" />
+        <template v-if="listLoading && !im.conversations.length">
+          <div v-for="n in 6" :key="`conv-skeleton-${n}`" class="im-conv" aria-hidden="true">
+            <span class="im-skeleton im-skeleton-avatar" />
+            <span class="im-conv-copy">
+              <span class="im-skeleton im-skeleton-line" style="width: 52%" />
+              <span class="im-skeleton im-skeleton-line" style="width: 78%" />
+            </span>
+          </div>
+        </template>
+        <template v-else>
+          <button v-for="c in filteredConversations" :key="String(c.conversationId)" type="button" class="im-conv" :class="{ active: String(c.conversationId) === activeId, pinned: c.pin }" @click="selectConversation(String(c.conversationId))">
+            <HubAvatar :label="c.title" :image="conversationAvatar(c)" size="md" :agent="kindOf(c) === 'agent'" />
+            <span class="im-conv-copy">
+              <span class="im-conv-top"><strong>{{ c.title }}</strong><time>{{ conversationTime(c.lastMessageAt) }}</time></span>
+              <span class="im-conv-bottom"><small>{{ lastMessageText(c) }}<em v-if="c.memberCount" class="im-conv-count"> · {{ c.memberCount }}人</em></small><BellOff v-if="c.mute" :size="12" class="im-mute-icon" /><i v-if="c.unreadCount > 0" class="im-unread" :class="{ muted: c.mute }">{{ c.unreadCount > 99 ? '99+' : c.unreadCount }}</i></span>
+            </span>
+          </button>
+          <HubEmpty v-if="!filteredConversations.length" title="没有匹配的会话" :icon="MessageSquare" />
+        </template>
       </div>
     </aside>
     <div
@@ -1095,7 +1174,7 @@ onBeforeUnmount(() => {
       <header class="im-chat-head">
         <div class="im-chat-title">
           <HubAvatar :label="activeConversation.title" size="md" :agent="activeKind === 'agent'" />
-          <span><span class="im-chat-name"><h2>{{ activeTitle }}</h2><em v-if="activeKind === 'agent'">AI 助手</em></span><small>{{ activeSubtitle }}</small></span>
+          <span><span class="im-chat-name"><h2>{{ activeTitle }}</h2><em v-if="activeKind === 'agent'">AI</em></span><small v-if="activeSubtitle">{{ activeSubtitle }}</small></span>
         </div>
         <div class="im-chat-actions">
           <button
@@ -1145,9 +1224,10 @@ onBeforeUnmount(() => {
           <template v-for="item in streamItems" :key="item.key">
             <!-- 微信式时间分隔条：间隔 >5 分钟的第一条消息前插入 -->
             <div v-if="item.type === 'time'" class="im-time-divider">{{ item.label }}</div>
+            <div v-else-if="item.type === 'unread'" class="im-unread-divider"><span>以下为新消息</span></div>
             <article
               v-else
-              class="im-row" :class="[item.message.side]"
+              class="im-row" :class="[item.message.side, { 'group-start': item.head }]"
               :data-message-id="item.message.id"
             >
               <div v-if="item.message.side === 'system'" class="im-system-line">
@@ -1170,7 +1250,7 @@ onBeforeUnmount(() => {
                 v-else
                 :message="item.message"
                 :avatar-url="senderAvatar(item.message)"
-                :show-author="activeKind === 'team' && item.message.side !== 'right'"
+                :show-avatar="item.head"
                 :quote="resolveQuote(item.message.quotedMessageId)"
                 :mention-names="allMentionNames"
                 @action="openMessageMenu"
@@ -1180,8 +1260,29 @@ onBeforeUnmount(() => {
             </article>
           </template>
         </template>
-        <HubEmpty v-else key="empty-stream" :title="im.loadingConversations[activeId] ? '正在加载消息…' : recordKeyword ? `没有包含「${recordKeyword}」的消息` : '暂无消息，说点什么吧'" :icon="MessageSquare" />
+        <div v-else-if="im.loadingConversations[activeId]" key="stream-skeleton" class="im-stream-skeleton" aria-hidden="true">
+          <div v-for="n in 3" :key="`stream-skeleton-${n}`" class="im-row group-start">
+            <span class="im-skeleton im-skeleton-avatar" />
+            <span class="im-skeleton im-skeleton-bubble" :style="{ width: `${36 + n * 14}%` }" />
+          </div>
+        </div>
+        <HubEmpty v-else key="empty-stream" :title="recordKeyword ? `没有包含「${recordKeyword}」的消息` : '暂无消息，说点什么吧'" :icon="MessageSquare" />
         </TransitionGroup>
+        <!-- 同步状态放在消息窗口内：加载中用骨架屏占位，离线/异常用一行轻提示 -->
+        <div v-if="syncVisible" class="im-stream-tail">
+          <div v-if="syncLoading" class="im-row group-start" aria-hidden="true">
+            <span class="im-skeleton im-skeleton-avatar" />
+            <span class="im-skeleton im-skeleton-bubble" style="width: 40%" />
+          </div>
+          <div v-else class="im-stream-note" role="status">
+            <i class="im-sync-dot" :class="syncTone" />
+            <span>{{ syncText }}</span>
+            <time v-if="localStatus.offline && syncCachedAt">{{ syncCachedAt }}</time>
+            <button v-if="localStatus.pending" type="button" class="im-sync-action" @click="router.push('/settings')">
+              待同步 {{ localStatus.pending }}<template v-if="localStatus.conflicts"> · 需处理 {{ localStatus.conflicts }}</template>
+            </button>
+          </div>
+        </div>
       </div>
       <Transition name="im-latest">
         <button v-if="awayFromLatest" type="button" class="im-latest-btn" aria-label="回到最新消息" @click="scrollToLatest">
@@ -1193,20 +1294,17 @@ onBeforeUnmount(() => {
       <footer class="im-composer">
         <div v-if="quotedMessage" class="im-quote-bar">
           <button class="im-quote-card" type="button" @click="jumpToQuoted(quotedMessage.id)">
-            <Quote :size="14" />
-            <span>
-              <strong>{{ quotedMessage.author }}</strong>
-              <em>{{ quotedMessage.body || '[附件]' }}</em>
-            </span>
+            <strong>{{ quotedMessage.author }}</strong>
+            <em>{{ quotedMessage.body || '[附件]' }}</em>
           </button>
           <button class="im-icon-btn" type="button" aria-label="取消引用" @click="quotedMessage = null">
-            <X :size="15" />
+            <X :size="15" :stroke-width="1.6" />
           </button>
         </div>
 
         <div class="im-composer-row">
           <div class="im-input-wrap">
-            <textarea v-model="draft" rows="3" placeholder="输入消息，@ 可提及成员或 Agent…" :disabled="sending" @input="onDraftInput" @keydown.enter.exact.prevent="sendMessage" />
+            <textarea ref="composerInput" v-model="draft" placeholder="输入消息，@ 可提及成员或 Agent…" :disabled="sending" @input="onDraftInput" @keydown.enter.exact.prevent="sendMessage" />
           </div>
           <div class="im-composer-tools">
           <div class="im-tool-group">
@@ -1234,8 +1332,8 @@ onBeforeUnmount(() => {
           </div>
           <input ref="attachInput" type="file" hidden @change="handleAttachSelected" />
 
-          <button type="button" class="im-icon-btn im-tool-btn" aria-label="上传图片" title="上传图片" @click="pickAttachFile"><Image :size="18" /></button>
-          <button type="button" class="im-icon-btn im-tool-btn" aria-label="@提及" @click.stop="insertAtSymbol"><AtSign :size="18" /></button>
+          <button type="button" class="im-icon-btn im-tool-btn" aria-label="上传图片" title="上传图片" @click="pickAttachFile"><Image :size="18" :stroke-width="1.6" /></button>
+          <button type="button" class="im-icon-btn im-tool-btn" aria-label="@提及" title="@提及" @click.stop="insertAtSymbol"><AtSign :size="18" :stroke-width="1.6" /></button>
           <div class="im-input-wrap im-mention-wrap">
             <div v-if="mentionPanelOpen" class="im-mention-panel" @click.stop>
               <button
@@ -1248,8 +1346,6 @@ onBeforeUnmount(() => {
               <p v-if="!mentionCandidates.length" class="im-mention-empty">没有可提及的成员</p>
             </div>
           </div>
-
-          <button type="button" class="im-icon-btn im-tool-btn" aria-label="更多消息工具" title="更多消息工具" @click.stop="openAttachMenu"><MoreHorizontal :size="18" /></button>
           </div>
           <button type="button" class="im-send-btn" :disabled="sending || !draft.trim()" @click="sendMessage"><Send :size="16" />发送</button>
           </div>
@@ -1269,161 +1365,139 @@ onBeforeUnmount(() => {
       <div class="im-profile">
         <HubAvatar :label="activeConversation.title" size="xl" :agent="activeKind === 'agent'" />
         <strong>{{ activeConversation.title }}</strong>
-        <small>{{ activeSubtitle }}</small>
+        <small v-if="activeSubtitle">{{ activeSubtitle }}</small>
       </div>
 
-      <!-- 群聊详情 -->
-      <template v-if="activeKind === 'team'">
-        <h4 class="im-detail-title">
-          群成员<em>{{ groupMembers.length }} 人</em>
-          <button
-            v-if="groupMembers.length > 12" type="button" class="im-detail-more"
-            @click="allMembersOpen = true"
-          >查看全部</button>
-        </h4>
+      <!-- 快捷操作：单色线性图标 + 两字标签，激活态用主色 -->
+      <div class="im-quick-actions">
+        <button type="button" class="im-quick" @click="recordSearchOpen = true">
+          <Search :size="18" :stroke-width="1.6" />
+          <span>查找</span>
+        </button>
+        <button type="button" class="im-quick" :class="{ on: activeConversation.pin }" :disabled="prefUpdating" @click="togglePreference('pin')">
+          <Pin :size="18" :stroke-width="1.6" />
+          <span>置顶</span>
+        </button>
+        <button type="button" class="im-quick" :class="{ on: activeConversation.mute }" :disabled="prefUpdating" @click="togglePreference('mute')">
+          <BellOff :size="18" :stroke-width="1.6" />
+          <span>免打扰</span>
+        </button>
+        <button v-if="activeKind === 'team' && isGroupOwner" type="button" class="im-quick" @click="openAddMembers">
+          <Plus :size="18" :stroke-width="1.6" />
+          <span>添加</span>
+        </button>
+      </div>
+
+      <!-- 群聊：成员 -->
+      <section v-if="activeKind === 'team'" class="im-group">
+        <h4 class="im-group-title">成员</h4>
         <div class="im-members">
-          <span v-for="m in groupMembers.slice(0, 12)" :key="String(m.memberId)" class="im-member" :title="m.displayName">
+          <span v-for="m in groupMembers.slice(0, 9)" :key="String(m.memberId)" class="im-member" :title="m.displayName">
             <HubAvatar :label="m.displayName" size="sm" :agent="m.memberType === 'AGENT'" />
           </span>
-          <button v-if="isGroupOwner" type="button" class="im-member-add" aria-label="添加成员" @click="openAddMembers">
-            <Plus :size="14" :stroke-width="2" />
+          <button v-if="groupMembers.length > 9" type="button" class="im-member-add" aria-label="查看全部成员" @click="allMembersOpen = true">
+            <MoreHorizontal :size="14" :stroke-width="2" />
           </button>
         </div>
-        <h4 class="im-detail-title">
-          群公告
-          <button type="button" class="im-detail-more" @click="openNoticeDetail">详情</button>
-        </h4>
-        <p class="im-detail-note im-notice-preview" @click="openNoticeDetail">{{ activeDetail?.groupProfile?.noticeText || '暂无公告' }}</p>
-        <div class="im-detail-rows">
-          <div class="im-detail-row static">
-            <UsersRound :size="16" :stroke-width="2" />
-            <span>群聊名称</span>
-            <em class="im-detail-row-value">{{ activeConversation.title }}</em>
-          </div>
-          <button v-if="isGroupOwner" type="button" class="im-detail-row" @click="openGroupPanel">
-            <FileText :size="16" :stroke-width="2" />
-            <span>群公告</span>
-            <em class="im-detail-row-value">{{ activeDetail?.groupProfile?.noticeText ? '已发布' : '未设置' }}</em>
-            <ChevronRight :size="14" :stroke-width="2" class="im-row-arrow" />
-          </button>
-          <button v-if="isGroupOwner" type="button" class="im-detail-row" @click="openGroupPanel">
-            <UsersRound :size="16" :stroke-width="2" />
-            <span>群管理</span>
-            <ChevronRight :size="14" :stroke-width="2" class="im-row-arrow" />
-          </button>
-          <button type="button" class="im-detail-row" @click="recordSearchOpen = true">
-            <Search :size="16" :stroke-width="2" />
-            <span>查找聊天记录</span>
-            <ChevronRight :size="14" :stroke-width="2" class="im-row-arrow" />
-          </button>
-          <button type="button" class="im-detail-row" @click="openNickname">
-            <AtSign :size="16" :stroke-width="2" />
-            <span>本群昵称</span>
-            <em class="im-detail-row-value">{{ myGroupNickname || '未设置' }}</em>
-            <ChevronRight :size="14" :stroke-width="2" class="im-row-arrow" />
-          </button>
-        </div>
-        <div class="im-detail-switches">
-          <div class="im-switch-row">
-            <span>消息免打扰</span>
-            <button
-              type="button" class="im-switch" :class="{ on: activeConversation.mute }"
-              role="switch" :aria-checked="Boolean(activeConversation.mute)"
-              :disabled="prefUpdating" @click="togglePreference('mute')"
-            ><i /></button>
-          </div>
-          <div class="im-switch-row">
-            <span>置顶聊天</span>
-            <button
-              type="button" class="im-switch" :class="{ on: activeConversation.pin }"
-              role="switch" :aria-checked="Boolean(activeConversation.pin)"
-              :disabled="prefUpdating" @click="togglePreference('pin')"
-            ><i /></button>
-          </div>
-          <div class="im-switch-row">
-            <span>保存到通讯录</span>
-            <button
-              type="button" class="im-switch" :class="{ on: activeConversation.saveToContacts }"
-              role="switch" :aria-checked="Boolean(activeConversation.saveToContacts)"
-              :disabled="prefUpdating" @click="togglePreference('saveToContacts')"
-            ><i /></button>
-          </div>
-          <div class="im-switch-row">
-            <span>显示成员昵称</span>
-            <button
-              type="button" class="im-switch" :class="{ on: activeConversation.showMemberNickname !== false }"
-              role="switch" :aria-checked="activeConversation.showMemberNickname !== false"
-              :disabled="prefUpdating" @click="togglePreference('showMemberNickname')"
-            ><i /></button>
-          </div>
-        </div>
-        <h4 class="im-detail-title">群文件<em v-if="groupFiles.length">{{ groupFiles.length }}</em></h4>
-        <div class="im-files">
-          <p v-if="groupFilesLoading" class="im-detail-note">加载中…</p>
-          <p v-else-if="!groupFiles.length" class="im-detail-note">暂无群文件</p>
+      </section>
+
+      <!-- 群聊：公告 -->
+      <section v-if="activeKind === 'team'" class="im-group">
+        <h4 class="im-group-title">公告</h4>
+        <button type="button" class="im-announce" :class="{ empty: !activeDetail?.groupProfile?.noticeText }" @click="openNoticeDetail">
+          <span v-if="activeDetail?.groupProfile?.noticeText" class="im-announce-text">{{ activeDetail.groupProfile.noticeText }}</span>
+          <span v-else class="im-announce-empty"><FileText :size="16" :stroke-width="2" /></span>
+        </button>
+      </section>
+
+      <!-- 设置：分组行，单色线性图标 + 值/开关 -->
+      <section class="im-group">
+        <button v-if="activeKind === 'team' && isGroupOwner" type="button" class="im-row-item" @click="openGroupPanel">
+          <UsersRound :size="16" :stroke-width="1.6" class="im-row-icon" />
+          <span class="im-row-label">群管理</span>
+          <ChevronRight :size="14" :stroke-width="1.6" class="im-row-arrow" />
+        </button>
+        <button v-if="activeKind === 'team'" type="button" class="im-row-item" @click="openNickname">
+          <AtSign :size="16" :stroke-width="1.6" class="im-row-icon" />
+          <span class="im-row-label">我的昵称</span>
+          <em class="im-row-value">{{ myGroupNickname || '—' }}</em>
+          <ChevronRight :size="14" :stroke-width="1.6" class="im-row-arrow" />
+        </button>
+        <button v-if="activeKind === 'private'" type="button" class="im-row-item" @click="openRemark">
+          <FileText :size="16" :stroke-width="1.6" class="im-row-icon" />
+          <span class="im-row-label">备注</span>
+          <em class="im-row-value">{{ peerMember?.displayName || '—' }}</em>
+          <ChevronRight :size="14" :stroke-width="1.6" class="im-row-arrow" />
+        </button>
+        <div v-if="activeKind === 'team'" class="im-row-item static">
+          <UsersRound :size="16" :stroke-width="1.6" class="im-row-icon" />
+          <span class="im-row-label">显示成员昵称</span>
           <button
-            v-for="f in groupFiles" :key="String(f.attachmentRefId)" type="button"
+            type="button" class="im-switch" :class="{ on: activeConversation.showMemberNickname !== false }"
+            role="switch" :aria-checked="activeConversation.showMemberNickname !== false"
+            :disabled="prefUpdating" @click="togglePreference('showMemberNickname')"
+          ><i /></button>
+        </div>
+        <div v-if="activeKind === 'team'" class="im-row-item static">
+          <BookUser :size="16" :stroke-width="1.6" class="im-row-icon" />
+          <span class="im-row-label">保存到通讯录</span>
+          <button
+            type="button" class="im-switch" :class="{ on: activeConversation.saveToContacts }"
+            role="switch" :aria-checked="Boolean(activeConversation.saveToContacts)"
+            :disabled="prefUpdating" @click="togglePreference('saveToContacts')"
+          ><i /></button>
+        </div>
+      </section>
+
+      <!-- AI：快捷提问 -->
+      <section v-if="activeKind === 'agent'" class="im-group">
+        <h4 class="im-group-title">提问</h4>
+        <div class="im-quick-qs">
+          <button
+            v-for="q in ['我的年假还剩几天？', '差旅报销制度怎么查？', '帮我发起请假申请']" :key="q"
+            type="button" class="im-quick-q" @click="draft = q"
+          >{{ q }}</button>
+        </div>
+      </section>
+
+      <!-- 群文件：有内容才出现，空分区不占位 -->
+      <section v-if="activeKind === 'team' && (groupFilesLoading || groupFiles.length)" class="im-group">
+        <h4 class="im-group-title">文件<em v-if="groupFiles.length">{{ groupFiles.length }}</em></h4>
+        <div v-if="groupFilesLoading" class="im-files">
+          <span v-for="n in 3" :key="`file-skeleton-${n}`" class="im-skeleton im-skeleton-line" style="height: 40px" />
+        </div>
+        <div v-else class="im-files">
+          <button
+            v-for="f in groupFiles.slice(0, 4)" :key="String(f.attachmentRefId)" type="button"
             class="im-file-item" @click="downloadGroupFile(f)"
           >
             <span class="im-file-icon"><FileText :size="15" :stroke-width="2" /></span>
             <span class="im-file-copy">
               <strong>{{ f.displayName }}</strong>
-              <small>{{ formatSize(f.fileSize) }}<template v-if="f.uploaderName"> · {{ f.uploaderName }}</template></small>
+              <small>{{ formatSize(f.fileSize) }}</small>
             </span>
-            <Download :size="14" :stroke-width="2" class="im-file-dl" />
           </button>
         </div>
-        <div class="im-detail-danger">
-          <button type="button" class="im-danger-link" @click="clearConfirmOpen = true">清空聊天记录</button>
-          <button v-if="isGroupOwner" type="button" class="im-danger-link" @click="dismissConfirmOpen = true">解散群聊</button>
-          <button v-else type="button" class="im-danger-link" @click="leaveConfirmOpen = true">退出群聊</button>
-          <HubDialog v-if="dismissConfirmOpen" @close="dismissConfirmOpen = false">
-            <div class="im-dialog"><h2>解散群聊</h2><p class="im-confirm-text">解散后所有成员都无法继续发送消息，此操作不可撤销。</p><footer class="im-dialog-foot"><HubButton :disabled="dismissing" @click="dismissConfirmOpen = false">取消</HubButton><HubButton variant="danger" :disabled="dismissing" @click="dismissActiveGroup">{{ dismissing ? '解散中…' : '确认解散' }}</HubButton></footer></div>
-          </HubDialog>
-        </div>
-      </template>
+      </section>
 
-      <!-- AI 会话详情 -->
-      <template v-else-if="activeKind === 'agent'">
-        <h4 class="im-detail-title">快捷提问</h4>
+      <!-- 危险操作：独立分组 -->
+      <section class="im-group">
+        <button type="button" class="im-row-item danger" @click="clearConfirmOpen = true">
+          <Trash2 :size="16" :stroke-width="1.6" class="im-row-icon" />
+          <span class="im-row-label">清空聊天记录</span>
+        </button>
         <button
-          v-for="q in ['我的年假还剩几天？', '差旅报销制度怎么查？', '帮我发起请假申请']" :key="q"
-          type="button" class="im-quick-q" @click="draft = q"
-        >{{ q }}</button>
-        <p class="im-detail-note">向 TA 提问制度、假期、流程问题，回答可引用知识库出处。</p>
-      </template>
+          v-if="activeKind === 'team'" type="button" class="im-row-item danger"
+          @click="isGroupOwner ? (dismissConfirmOpen = true) : (leaveConfirmOpen = true)"
+        >
+          <LogOut :size="16" :stroke-width="1.6" class="im-row-icon" />
+          <span class="im-row-label">{{ isGroupOwner ? '解散群聊' : '退出群聊' }}</span>
+        </button>
+      </section>
 
-      <!-- 私聊/系统详情 -->
-      <template v-else>
-        <h4 class="im-detail-title">会话信息</h4>
-        <p class="im-detail-note">{{ lastMessageText(activeConversation) }}</p>
-        <div v-if="activeKind === 'private'" class="im-detail-rows">
-          <button type="button" class="im-detail-row" @click="openRemark">
-            <FileText :size="16" :stroke-width="2" />
-            <span>备注</span>
-            <em class="im-detail-row-value">{{ peerMember?.displayName || '未设置' }}</em>
-            <ChevronRight :size="14" :stroke-width="2" class="im-row-arrow" />
-          </button>
-        </div>
-        <div v-if="activeKind !== 'system'" class="im-detail-switches">
-          <div class="im-switch-row">
-            <span>消息免打扰</span>
-            <button
-              type="button" class="im-switch" :class="{ on: activeConversation.mute }"
-              role="switch" :aria-checked="Boolean(activeConversation.mute)"
-              :disabled="prefUpdating" @click="togglePreference('mute')"
-            ><i /></button>
-          </div>
-          <div class="im-switch-row">
-            <span>置顶聊天</span>
-            <button
-              type="button" class="im-switch" :class="{ on: activeConversation.pin }"
-              role="switch" :aria-checked="Boolean(activeConversation.pin)"
-              :disabled="prefUpdating" @click="togglePreference('pin')"
-            ><i /></button>
-          </div>
-        </div>
-      </template>
+      <HubDialog v-if="dismissConfirmOpen" @close="dismissConfirmOpen = false">
+        <div class="im-dialog"><h2>解散群聊</h2><p class="im-confirm-text">解散后所有成员都无法继续发送消息，此操作不可撤销。</p><footer class="im-dialog-foot"><HubButton :disabled="dismissing" @click="dismissConfirmOpen = false">取消</HubButton><HubButton variant="danger" :disabled="dismissing" @click="dismissActiveGroup">{{ dismissing ? '解散中…' : '确认解散' }}</HubButton></footer></div>
+      </HubDialog>
     </aside>
     </Transition>
 
