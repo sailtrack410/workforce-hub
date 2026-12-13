@@ -3,7 +3,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
-  Bell, BookOpen, BookUser, CalendarDays, CheckSquare, ChevronDown,
+  Bell, BookOpen, BookUser, CalendarDays, CheckSquare, ListTodo, ChevronDown,
   ChevronRight, Cloud, LayoutDashboard, LogOut, MessageSquare, Moon,
   Search, Settings, Stamp, SunMedium, UserRound,
 } from 'lucide-vue-next';
@@ -48,8 +48,8 @@ const socket = useImSocket({
 const primaryNav = [
   { id: 'messages', label: '消息', path: '/messages', icon: MessageSquare },
   { id: 'workbench', label: '工作台', path: '/workbench', icon: LayoutDashboard },
-  { id: 'tasks', label: '任务', path: '/tasks', icon: CheckSquare },
-  { id: 'todos', label: '待办', path: '/todos', icon: Bell },
+  { id: 'tasks', label: '团队任务', path: '/tasks', icon: CheckSquare },
+  { id: 'todos', label: '个人待办', path: '/todos', icon: ListTodo },
   { id: 'notifications', label: '通知', path: '/notifications', icon: Bell },
   { id: 'approvals', label: '审批', path: '/approvals', icon: Stamp },
   { id: 'attendance', label: '考勤', path: '/attendance', icon: CalendarDays },
@@ -200,7 +200,6 @@ onBeforeUnmount(() => {
         <kbd>⌘ K</kbd>
       </form>
     </header>
-    <div v-if="localStatus.offline || localStatus.error || localStatus.pending" class="hw-local-status" role="status">{{ localStatus.error || (localStatus.offline ? '离线缓存' : '同步中') }}<time v-if="localStatus.offline && localStatus.cachedAt">{{ new Date(localStatus.cachedAt).toLocaleString('zh-CN', { hour12: false }) }}</time><button v-if="localStatus.pending" type="button" @click="goto('/settings')">待同步 {{ localStatus.pending }}<span v-if="localStatus.conflicts"> · 需处理 {{ localStatus.conflicts }}</span></button></div>
 
     <div class="hw-body" :class="{ 'nav-resizing': navResizing }" :style="{ '--hw-nav-width': `${navWidth}px` }">
       <aside class="hw-primary-nav" :class="{ compact: navWidth === NAV_MIN_WIDTH }" aria-label="一级导航">
@@ -260,31 +259,30 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .hw-shell { display: flex; flex-direction: column; height: 100dvh; min-width: 960px; background: var(--hw-canvas); overflow: hidden; }
-.hw-local-status { display: flex; align-items: center; gap: 16px; padding: 6px 20px; background: var(--hw-sky); color: var(--hw-secondary); font-size: 12px; flex: none; }
-.hw-local-status button { border: 0; background: transparent; color: var(--hw-primary); cursor: pointer; }
 .hw-topbar { display: flex; align-items: center; justify-content: space-between; height: 56px; padding: 0 20px 0 calc(20px + var(--hw-desktop-inset)); border-bottom: 1px solid var(--hw-border); background: var(--hw-card); flex: none; app-region: drag; -webkit-app-region: drag; }
 .hw-topbar button, .hw-topbar input, .hw-topbar form { app-region: no-drag; -webkit-app-region: no-drag; }
 .hw-brand { display: flex; align-items: center; gap: 12px; border: 0; background: transparent; color: var(--hw-ink); cursor: pointer; }
 .hw-brand-mark { display: block; width: 28px; height: 28px; object-fit: contain; flex: none; }
 .hw-brand strong { font-size: 16px; font-weight: 600; white-space: nowrap; }
-.hw-global-search { display: flex; align-items: center; gap: 10px; width: 400px; height: 36px; padding: 0 12px; border: 1px solid transparent; border-radius: 6px; background: var(--hw-inner); color: var(--hw-muted); transition: border-color var(--hw-duration-fast) var(--hw-motion-enter), background var(--hw-duration-fast); }
+.hw-global-search { display: flex; align-items: center; gap: var(--hw-space-2); width: min(400px, 40vw); height: var(--hw-control-md); padding: 0 var(--hw-space-3); border: 1px solid transparent; border-radius: var(--hw-radius-control); background: var(--hw-chip); color: var(--hw-muted); transition: border-color var(--hw-duration-fast) var(--hw-motion-enter), background var(--hw-duration-fast); }
 .hw-global-search:focus-within { border-color: var(--hw-sky-strong); background: var(--hw-card); }
-.hw-global-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--hw-ink); font-size: 12px; appearance: none; -webkit-appearance: none; }
+.hw-global-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--hw-ink); font-size: var(--hw-font-body); appearance: none; -webkit-appearance: none; }
 .hw-global-search input:focus-visible { outline: none; }
 .hw-global-search input::-webkit-search-cancel-button, .hw-global-search input::-webkit-search-decoration { display: none; }
 .hw-global-search input::placeholder { color: var(--hw-muted); }
 .hw-global-search kbd { font: 11px Inter, sans-serif; color: var(--hw-muted); white-space: nowrap; }
 .hw-body { display: flex; flex: 1; min-height: 0; position: relative; }
-.hw-primary-nav { display: flex; flex-direction: column; justify-content: space-between; width: var(--hw-nav-width, 180px); padding: 16px 8px 12px; background: var(--hw-nav-bg); color: var(--hw-nav-text); flex: none; overflow: visible; z-index: 10; }
+.hw-primary-nav { display: flex; flex-direction: column; justify-content: space-between; width: var(--hw-nav-width, 180px); padding: 16px 8px 12px; border-right: 1px solid var(--hw-border); background: var(--hw-nav-bg); color: var(--hw-nav-text); flex: none; overflow: visible; z-index: 10; }
 .hw-nav-resizer { position: absolute; top: 0; bottom: 0; left: var(--hw-nav-width, 180px); width: 8px; margin-left: -4px; cursor: col-resize; touch-action: none; z-index: 20; }
 .hw-nav-resizer::after { content: ''; position: absolute; inset: 0 3px; background: transparent; transition: background var(--hw-duration-fast); }
 .hw-nav-resizer:hover::after, .hw-nav-resizer:focus-visible::after, .nav-resizing .hw-nav-resizer::after { background: var(--hw-primary); }
 .nav-resizing { cursor: col-resize; user-select: none; }
-.hw-nav-list { display: flex; flex-direction: column; gap: 4px; }
+.hw-nav-list { display: flex; flex-direction: column; gap: 4px; min-height: 0; overflow-y: auto; }
 .hw-nav-item, .hw-account { position: relative; display: flex; align-items: center; gap: 8px; width: 100%; height: 40px; padding: 0 16px; border: 0; border-radius: 6px; background: transparent; color: inherit; font-size: 14px; text-align: left; cursor: pointer; white-space: nowrap; transition: background var(--hw-duration-fast), color var(--hw-duration-fast); }
 .hw-nav-item:hover, .hw-account:hover { background: var(--hw-nav-hover); color: var(--hw-on-primary); }
-.hw-nav-item.active { background: var(--hw-nav-active); color: var(--hw-on-primary); }
+.hw-nav-item.active { background: var(--hw-nav-active); color: var(--hw-on-primary); font-weight: 500; }
 .hw-nav-item > svg, .hw-account > :first-child { flex: none; }
+.hw-nav-item { flex: none; }
 .hw-nav-label { overflow: hidden; text-overflow: ellipsis; }
 .hw-nav-item .hw-nav-label, .hw-account .hw-nav-label:first-of-type { flex: 1; }
 .hw-primary-nav.compact { padding-inline: 6px; }
@@ -292,9 +290,9 @@ onBeforeUnmount(() => {
 .hw-primary-nav.compact .hw-nav-label { display: none; }
 .hw-primary-nav.compact .hw-nav-badge { top: 3px; right: 3px; min-width: 8px; width: 8px; height: 8px; padding: 0; color: transparent; overflow: hidden; }
 .hw-nav-badge { position: absolute; right: 12px; display: grid; place-items: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 10px; background: var(--hw-red); color: var(--hw-on-primary); font: 500 11px/20px Inter, sans-serif; font-style: normal; }
-.hw-nav-bottom { display: flex; flex-direction: column; gap: 8px; }
+.hw-nav-bottom { display: flex; flex-direction: column; flex: none; gap: 8px; padding-top: 12px; }
 .hw-account-wrap { position: relative; }
-.hw-account { height: 44px; padding: 0 12px; border: 1px solid var(--hw-nav-active); background: var(--hw-nav-hover); }
+.hw-account { height: 44px; padding: 0 12px; border: 1px solid var(--hw-nav-active); border-radius: var(--hw-radius-control); background: var(--hw-nav-hover); }
 .hw-account-menu { position: absolute; left: 0; bottom: calc(100% + 10px); width: 188px; padding: 6px; border: 1px solid var(--hw-border); border-radius: 8px; background: var(--hw-card); box-shadow: var(--hw-shadow-menu); color: var(--hw-secondary); z-index: 30; }
 .hw-account-menu button { display: flex; align-items: center; gap: 10px; width: 100%; height: 40px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; color: inherit; font-size: 13px; cursor: pointer; text-align: left; }
 .hw-account-menu button:hover { background: var(--hw-chip); color: var(--hw-ink); }
