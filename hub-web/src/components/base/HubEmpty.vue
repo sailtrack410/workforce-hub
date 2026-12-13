@@ -41,14 +41,14 @@ withDefaults(defineProps<{
 .hw-empty-icon {
   display: grid;
   place-items: center;
-  width: 44px;
-  height: 44px;
-  border-radius: 999px;
+  width: 60px;
+  height: 60px;
+  border-radius: var(--hw-radius-panel);
   background: var(--hw-chip);
   color: var(--hw-tertiary);
   margin-bottom: 4px;
 }
-.hw-empty strong { font-size: 13px; font-weight: 500; color: var(--hw-secondary); }
+.hw-empty strong { font-size: var(--hw-font-body); font-weight: 500; color: var(--hw-secondary); }
 .hw-empty small { font-size: 12px; color: var(--hw-muted); }
 .hw-empty-actions { display: flex; gap: 8px; margin-top: 8px; }
 </style>

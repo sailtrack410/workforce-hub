@@ -69,6 +69,14 @@
   --hw-motion-exit: cubic-bezier(0.4, 0, 1, 1);
   --hw-duration-fast: 120ms;
   --hw-duration-panel: 200ms;
+
+  /* 图标色块：让功能不依赖文字即可识别（白字对比度均 ≥3:1） */
+  --hw-tile-blue: #1677ff;
+  --hw-tile-green: #168a50;
+  --hw-tile-orange: #c26a00;
+  --hw-tile-purple: #7c5cbf;
+  --hw-tile-red: #d93026;
+  --hw-tile-gray: #5f6b7a;
 }
 
 [data-theme='dark'] {

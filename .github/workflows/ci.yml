@@ -15,6 +15,7 @@ jobs:
       server: ${{ steps.filter.outputs.server }}
       admin-web: ${{ steps.filter.outputs.admin-web }}
       employee-web: ${{ steps.filter.outputs.employee-web }}
+      hub-web: ${{ steps.filter.outputs.hub-web }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -29,6 +30,8 @@ jobs:
             employee-web:
               - 'employee-web/**'
               - 'shared-web/**'
+            hub-web:
+              - 'hub-web/**'
 
   server-test:
     needs: detect-changes
@@ -79,3 +82,21 @@ jobs:
         run: cd employee-web && npm run test
       - name: Build
         run: cd employee-web && npm run build
+
+  hub-web-check:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.hub-web == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: hub-web/package-lock.json
+      - name: Install dependencies
+        run: cd hub-web && npm ci
+      - name: Test
+        run: cd hub-web && npm run test
+      - name: Build
+        run: cd hub-web && npm run build

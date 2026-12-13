@@ -89,3 +89,6 @@ deliverables/
 # archify 架构图产物与画布导出素材，仅本地留档
 .archify/
 735404406189219/
+
+# 消息层视觉预览（仅本地截图核对用）
+hub-web/preview/

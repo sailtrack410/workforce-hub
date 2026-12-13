@@ -1,12 +1,13 @@
 <script setup lang="ts">
 /**
- * ImBubble：消息气泡（画布：右蓝左灰 r16 pad 16/12 + 36 圆头像）。
- * 媒体规则（批次⑨）：图片直接预览不包气泡、视频封面+播放标识、文件/文档显示类型卡片；
- * 时间戳不由气泡显示（消息流按间隔插入时间分隔条）。
+ * ImBubble：消息行（飞书/钉钉取向）。
+ * 头像顶部对齐、姓名与时间同行、分组续接缩进；引用块内嵌在气泡顶部；
+ * 附件不进气泡，用独立卡片；自己的消息在气泡下方显示发送状态。
  */
 import { computed, onMounted, ref } from 'vue';
 import {
-  CornerUpLeft, FileSpreadsheet, FileText, File as FileIcon, MoreHorizontal, Play, X,
+  AlertCircle, Download, FileSpreadsheet, FileText, File as FileIcon,
+  Loader2, MoreHorizontal, Play, X, ZoomIn,
 } from 'lucide-vue-next';
 import HubAvatar from '../base/HubAvatar.vue';
 import { imApi } from '@/api';
@@ -18,13 +19,14 @@ const props = withDefaults(defineProps<{
   message: MessageView;
   avatarUrl?: string;
   avatarLabel?: string;
-  showAuthor?: boolean;
+  /** 分组续接的消息不重复渲染头像与姓名，左侧留等宽占位 */
+  showAvatar?: boolean;
   quote?: { id: string; author: string; body: string } | null;
   mentionNames?: string[];
 }>(), {
   avatarUrl: '',
   avatarLabel: '',
-  showAuthor: false,
+  showAvatar: true,
   quote: null,
   mentionNames: () => [],
 });
@@ -37,16 +39,22 @@ const emit = defineEmits<{
 
 const isRight = computed(() => props.message.side === 'right');
 const displayBody = computed(() => (props.message.recalled ? '消息已撤回' : props.message.body));
+const hasBubble = computed(() => Boolean(displayBody.value.trim()) || Boolean(props.quote) || props.message.recalled);
+const clockTime = computed(() => {
+  const raw = props.message.sentAt;
+  if (!raw) return '';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+});
+const pending = computed(() => props.message.status === 'PENDING');
+const failed = computed(() => props.message.status === 'FAILED');
 
 /* ---------- 附件分流：图片 / 视频 / 文件文档 ---------- */
 const imageFiles = computed(() => props.message.attachments.filter(isImageAttachment));
 const videoFiles = computed(() => props.message.attachments.filter(isVideoAttachment));
 const docFiles = computed(() =>
   props.message.attachments.filter((a) => !isImageAttachment(a) && !isVideoAttachment(a)));
-/** 纯媒体消息：无文本且无文档附件时，不包气泡背景 */
-const mediaOnly = computed(() =>
-  !displayBody.value.trim() && (imageFiles.value.length + videoFiles.value.length) > 0
-  && docFiles.value.length === 0 && !props.message.recalled);
 
 /* 图片预览：走 IM 消息附件 INLINE 票证换取可展示 URL（个人文件接口会 403） */
 const previewUrls = ref<Record<string, string>>({});
@@ -80,7 +88,15 @@ function ensureVideoUrl(f: ImMessageAttachment) {
   void fetchPreviewUrl(f);
 }
 
-/* 文件类型图标 */
+/* 文件类型标识：颜色与字形只表达文件类型，不表达操作 */
+function docTone(f: ImMessageAttachment) {
+  const mime = f.mimeType ?? '';
+  const name = f.displayName ?? '';
+  if (mime.includes('pdf') || /\.pdf$/i.test(name)) return 'red';
+  if (mime.includes('sheet') || /\.(xlsx?|csv)$/i.test(name)) return 'green';
+  if (mime.includes('word') || /\.(docx?)$/i.test(name)) return 'blue';
+  return 'gray';
+}
 function docIcon(f: ImMessageAttachment) {
   const mime = f.mimeType ?? '';
   const name = f.displayName ?? '';
@@ -131,101 +147,101 @@ function fileSize(bytes?: number | null) {
   if (!bytes) return '';
   if (bytes < 1024) return `${bytes}B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
+  return `${(bytes / 1024 * 1024).toFixed(1)}MB`;
 }
 </script>
 
 <template>
-  <div class="im-bubble-row" :class="{ right: isRight }">
-    <HubAvatar
-      v-if="!isRight"
-      :label="avatarLabel || message.author"
-      :image="avatarUrl"
-      size="md"
-      :agent="message.senderType === 'AGENT'"
-    />
-    <div class="im-bubble-stack" :class="{ right: isRight }">
-      <small v-if="message.status === 'PENDING'" class="im-bubble-author">待发送</small>
-      <small v-if="showAuthor && !isRight" class="im-bubble-author">{{ message.author }}</small>
-      <div class="im-bubble-wrap" :class="{ right: isRight }">
-        <!-- 引用卡独立于气泡上方：纵向堆叠，不与气泡同行 -->
+  <div class="im-msg" :class="{ right: isRight, head: showAvatar }">
+    <div class="im-msg-avatar">
+      <HubAvatar
+        v-if="showAvatar"
+        :label="avatarLabel || (isRight ? '我' : message.author)"
+        :image="avatarUrl"
+        size="sm"
+        :agent="message.senderType === 'AGENT'"
+      />
+    </div>
+
+    <div class="im-msg-body">
+      <header v-if="showAvatar && !isRight" class="im-msg-head">
+        <strong>{{ message.author }}</strong>
+        <em v-if="message.senderType === 'AGENT'">Agent</em>
+        <time v-if="clockTime">{{ clockTime }}</time>
+      </header>
+
+      <div v-if="hasBubble" class="im-bubble" :class="{ right: isRight, recalled: message.recalled }">
+        <button v-if="quote" type="button" class="im-quote" @click="emit('quote', quote.id)">
+          <span>{{ quote.author }}：{{ quote.body }}</span>
+        </button>
+        <p v-if="displayBody" class="im-bubble-text">
+          <template v-for="(seg, i) in bodySegments" :key="i">
+            <span v-if="seg.mention" class="im-bubble-mention">{{ seg.text }}</span>
+            <template v-else>{{ seg.text }}</template>
+          </template>
+        </p>
+      </div>
+
+      <!-- 图片：缩略图直接铺，hover 出放大角标 -->
+      <div v-if="imageFiles.length" class="im-media">
         <button
-          v-if="quote" type="button" class="im-bubble-quote"
-          @click="emit('quote', quote.id)"
+          v-for="f in imageFiles" :key="String(f.attachmentRefId)" type="button"
+          class="im-media-img" :class="{ failed: previewFailed[String(f.attachmentRefId)] }"
+          :aria-label="`查看图片 ${f.displayName}`"
+          @click="previewUrls[String(f.attachmentRefId)] && (lightboxUrl = previewUrls[String(f.attachmentRefId)])"
         >
-          <span class="im-bubble-quote-icon">
-            <CornerUpLeft :size="12" :stroke-width="2.5" />
+          <img v-if="previewUrls[String(f.attachmentRefId)]" :src="previewUrls[String(f.attachmentRefId)]" :alt="f.displayName" />
+          <span v-else-if="previewFailed[String(f.attachmentRefId)]" class="im-media-failed">
+            <FileIcon :size="20" :stroke-width="1.6" />
+            <em>{{ f.displayName }}</em>
           </span>
-          <span class="im-bubble-quote-copy">
-            <strong>{{ quote.author }}</strong>
-            <em>{{ quote.body }}</em>
+          <span v-else class="im-media-loading" />
+          <span v-if="previewUrls[String(f.attachmentRefId)]" class="im-media-zoom" aria-hidden="true">
+            <ZoomIn :size="16" :stroke-width="1.8" />
           </span>
         </button>
-        <div class="im-bubble-line">
-          <div
-            class="im-bubble"
-            :class="{ right: isRight, recalled: message.recalled, 'media-only': mediaOnly }"
-          >
-            <p v-if="displayBody" class="im-bubble-text">
-              <template v-for="(seg, i) in bodySegments" :key="i">
-                <span v-if="seg.mention" class="im-bubble-mention">{{ seg.text }}</span>
-                <template v-else>{{ seg.text }}</template>
-              </template>
-            </p>
-            <!-- 图片：直接预览，不用气泡包裹 -->
-            <div v-if="imageFiles.length" class="im-bubble-media">
-              <button
-                v-for="f in imageFiles" :key="String(f.attachmentRefId)" type="button"
-                class="im-media-img" :class="{ failed: previewFailed[String(f.attachmentRefId)] }"
-                @click="previewUrls[String(f.attachmentRefId)] && (lightboxUrl = previewUrls[String(f.attachmentRefId)])"
-              >
-                <img
-                  v-if="previewUrls[String(f.attachmentRefId)]"
-                  :src="previewUrls[String(f.attachmentRefId)]" :alt="f.displayName"
-                />
-                <span v-else-if="previewFailed[String(f.attachmentRefId)]" class="im-media-failed">
-                  <FileIcon :size="18" :stroke-width="2" />
-                  <em>{{ f.displayName }}</em>
-                  <small>预览通道待后端支持</small>
-                </span>
-                <span v-else class="im-media-loading">加载中…</span>
-              </button>
-            </div>
-            <!-- 视频：封面 + 播放标识 -->
-            <div v-if="videoFiles.length" class="im-bubble-media">
-              <button
-                v-for="f in videoFiles" :key="String(f.attachmentRefId)" type="button"
-                class="im-media-video" @mouseenter="ensureVideoUrl(f)" @click="openVideo(f)"
-              >
-                <span class="im-media-play"><Play :size="20" :stroke-width="2" /></span>
-                <span class="im-media-video-name">{{ f.displayName }}</span>
-              </button>
-            </div>
-            <!-- 文件/文档：类型卡片 -->
-            <div v-if="docFiles.length" class="im-bubble-files">
-              <button
-                v-for="file in docFiles" :key="String(file.attachmentRefId)" type="button"
-                class="im-bubble-file" @click="emit('attachment', file)"
-              >
-                <span class="im-bubble-file-icon">
-                  <component :is="docIcon(file)" :size="16" :stroke-width="2" />
-                </span>
-                <span class="im-bubble-file-copy">
-                  <strong>{{ file.displayName }}</strong>
-                  <small>{{ docType(file) }}<template v-if="fileSize(file.fileSize)"> · {{ fileSize(file.fileSize) }}</template></small>
-                </span>
-              </button>
-            </div>
-          </div>
-          <button type="button" class="im-bubble-more" aria-label="消息操作" @click="openMenu">
-            <MoreHorizontal :size="15" :stroke-width="2" />
-          </button>
-        </div>
+      </div>
+
+      <!-- 视频：封面 + 中央播放 -->
+      <div v-if="videoFiles.length" class="im-media">
+        <button
+          v-for="f in videoFiles" :key="String(f.attachmentRefId)" type="button"
+          class="im-media-video" :aria-label="`播放视频 ${f.displayName}`"
+          @mouseenter="ensureVideoUrl(f)" @click="openVideo(f)"
+        >
+          <span class="im-media-play"><Play :size="18" :stroke-width="2" /></span>
+          <span class="im-media-video-name">{{ f.displayName }}</span>
+        </button>
+      </div>
+
+      <!-- 文件：独立卡片 -->
+      <div v-if="docFiles.length" class="im-docs">
+        <button
+          v-for="file in docFiles" :key="String(file.attachmentRefId)" type="button"
+          class="im-doc" @click="emit('attachment', file)"
+        >
+          <span class="im-doc-type" :class="docTone(file)">
+            <component :is="docIcon(file)" :size="18" :stroke-width="1.8" />
+          </span>
+          <span class="im-doc-copy">
+            <strong>{{ file.displayName }}</strong>
+            <small>{{ docType(file) }}<template v-if="fileSize(file.fileSize)"> · {{ fileSize(file.fileSize) }}</template></small>
+          </span>
+          <Download :size="16" :stroke-width="1.6" class="im-doc-dl" />
+        </button>
+      </div>
+
+      <div v-if="isRight && (pending || failed)" class="im-msg-status" :class="{ failed }">
+        <Loader2 v-if="pending" :size="12" :stroke-width="2" class="im-spin" />
+        <AlertCircle v-else :size="12" :stroke-width="2" />
+        <span>{{ pending ? '发送中' : '发送失败' }}</span>
       </div>
     </div>
-    <HubAvatar v-if="isRight" label="我" :image="avatarUrl" size="md" />
 
-    <!-- 图片放大预览 -->
+    <button type="button" class="im-msg-more" aria-label="消息操作" @click="openMenu">
+      <MoreHorizontal :size="15" :stroke-width="1.8" />
+    </button>
+
     <Teleport to="body">
       <div v-if="lightboxUrl" class="im-lightbox" @click="lightboxUrl = ''">
         <img :src="lightboxUrl" alt="预览" @click.stop />
@@ -238,84 +254,132 @@ function fileSize(bytes?: number | null) {
 </template>
 
 <style scoped>
-.im-bubble-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  max-width: 88%;
-}
-.im-bubble-row.right { align-self: flex-end; }
-.im-bubble-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-.im-bubble-stack.right { align-items: flex-end; }
-.im-bubble-author { font-size: 12px; color: var(--hw-muted); padding-left: 2px; }
-.im-bubble-wrap {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  min-width: 0;
-}
-.im-bubble-wrap.right { align-items: flex-end; }
-.im-bubble-line {
+.im-msg {
   position: relative;
   display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
+  align-items: flex-start;
+  gap: 8px;
   max-width: 100%;
 }
+.im-msg.right { flex-direction: row-reverse; }
+.im-msg-avatar { width: 32px; flex: none; }
+.im-msg-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 420px;
+}
+.im-msg.right .im-msg-body { align-items: flex-end; }
+.im-msg-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  height: 18px;
+}
+.im-msg-head strong { font-size: 12px; font-weight: 500; color: var(--hw-secondary); }
+.im-msg-head em {
+  padding: 0 5px;
+  border-radius: 3px;
+  background: var(--hw-sky);
+  color: var(--hw-primary);
+  font-size: 10px;
+  font-style: normal;
+  line-height: 16px;
+}
+.im-msg-head time { font-size: 11px; color: var(--hw-muted); }
+
 .im-bubble {
-  padding: 12px 16px;
-  border-radius: 8px;
-  background: var(--hw-inner);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 8px 8px 8px 2px;
+  background: var(--hw-chip);
   color: var(--hw-ink);
   min-width: 0;
 }
-.im-bubble.right { background: var(--hw-primary); color: #fff; }
-.im-bubble.recalled {
-  background: var(--hw-chip);
-  color: var(--hw-muted);
-  font-style: italic;
+.im-bubble.right {
+  border-radius: 8px 8px 2px 8px;
+  background: var(--hw-primary);
+  color: var(--hw-on-primary);
 }
-/* 纯媒体消息：不包气泡背景 */
-.im-bubble.media-only {
-  padding: 0;
+.im-bubble.recalled { background: transparent; color: var(--hw-muted); font-style: italic; padding: 0; }
+.im-bubble-text {
+  font-size: 14px;
+  line-height: 22px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.im-bubble-mention { color: var(--hw-primary); font-weight: 500; }
+.im-bubble.right .im-bubble-mention { color: var(--hw-on-primary); text-decoration: underline; text-underline-offset: 2px; }
+
+/* 引用：单行「作者：原话」，左侧细竖线，不占多行文本块 */
+.im-quote {
+  display: block;
+  width: 100%;
+  padding: 1px 0 1px 8px;
+  border: 0;
+  border-left: 2px solid var(--hw-primary);
   background: transparent;
+  text-align: left;
+  cursor: pointer;
+  max-width: 100%;
 }
-.im-bubble-media {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+.im-quote span {
+  display: block;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--hw-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
+.im-bubble.right .im-quote { border-left-color: rgba(255, 255, 255, 0.6); }
+.im-bubble.right .im-quote span { color: rgba(255, 255, 255, 0.85); }
+
+.im-media { display: flex; flex-wrap: wrap; gap: 6px; }
 .im-media-img {
+  position: relative;
   display: block;
   padding: 0;
   border: 0;
-  border-radius: 12px;
+  border-radius: 8px;
   overflow: hidden;
   background: var(--hw-inner);
   cursor: zoom-in;
-  max-width: 260px;
-  max-height: 200px;
+  max-width: 240px;
+  max-height: 180px;
 }
 .im-media-img img {
   display: block;
-  max-width: 260px;
-  max-height: 200px;
+  max-width: 240px;
+  max-height: 180px;
   object-fit: cover;
 }
-.im-media-loading {
+.im-media-zoom {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
   display: grid;
   place-items: center;
-  width: 160px;
-  height: 100px;
-  font-size: 12px;
-  color: var(--hw-muted);
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: rgba(10, 14, 20, 0.5);
+  color: #fff;
+  opacity: 0;
+  transition: opacity var(--hw-duration-fast);
+}
+.im-media-img:hover .im-media-zoom { opacity: 1; }
+.im-media-loading {
+  display: block;
+  width: 180px;
+  height: 120px;
+  background: linear-gradient(90deg, var(--hw-inner) 25%, var(--hw-track) 37%, var(--hw-inner) 63%);
+  background-size: 200% 100%;
+  animation: im-shimmer 1.4s linear infinite;
 }
 .im-media-img.failed { cursor: default; }
 .im-media-failed {
@@ -323,22 +387,21 @@ function fileSize(bytes?: number | null) {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  width: 200px;
+  gap: 6px;
+  width: 180px;
   height: 110px;
   padding: 8px;
   color: var(--hw-muted);
 }
 .im-media-failed em {
+  max-width: 100%;
   font-style: normal;
   font-size: 12px;
   color: var(--hw-secondary);
-  max-width: 100%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.im-media-failed small { font-size: 10px; }
 .im-media-video {
   position: relative;
   display: grid;
@@ -346,7 +409,7 @@ function fileSize(bytes?: number | null) {
   width: 240px;
   height: 140px;
   border: 0;
-  border-radius: 12px;
+  border-radius: 8px;
   background: linear-gradient(135deg, #2b3648, #141a26);
   color: #fff;
   cursor: pointer;
@@ -359,7 +422,6 @@ function fileSize(bytes?: number | null) {
   height: 44px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.22);
-  backdrop-filter: blur(2px);
 }
 .im-media-video-name {
   position: absolute;
@@ -373,6 +435,80 @@ function fileSize(bytes?: number | null) {
   text-overflow: ellipsis;
   text-align: left;
 }
+
+/* 文件卡片 */
+.im-docs { display: flex; flex-direction: column; gap: 6px; }
+.im-doc {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 320px;
+  max-width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--hw-border);
+  border-radius: 8px;
+  background: var(--hw-card);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--hw-duration-fast);
+}
+.im-doc:hover { border-color: var(--hw-sky-strong); }
+.im-doc-type {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  color: var(--hw-on-primary);
+  flex: none;
+}
+.im-doc-type.red { background: var(--hw-tile-red); }
+.im-doc-type.green { background: var(--hw-tile-green); }
+.im-doc-type.blue { background: var(--hw-tile-blue); }
+.im-doc-type.gray { background: var(--hw-tile-gray); }
+.im-doc-copy { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+.im-doc-copy strong {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--hw-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.im-doc-copy small { font-size: 12px; color: var(--hw-muted); }
+.im-doc-dl { color: var(--hw-muted); flex: none; opacity: 0; transition: opacity var(--hw-duration-fast); }
+.im-doc:hover .im-doc-dl { opacity: 1; }
+
+.im-msg-status {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--hw-muted);
+}
+.im-msg-status.failed { color: var(--hw-tile-red); }
+.im-spin { animation: im-spin 900ms linear infinite; }
+
+.im-msg-more {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--hw-card);
+  color: var(--hw-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--hw-duration-fast), background var(--hw-duration-fast), color var(--hw-duration-fast);
+}
+.im-msg.right .im-msg-more { right: auto; left: 0; }
+.im-msg:hover .im-msg-more, .im-msg-more:focus-visible { opacity: 1; }
+.im-msg-more:hover { background: var(--hw-chip); color: var(--hw-secondary); }
+
 .im-lightbox {
   position: fixed;
   inset: 0;
@@ -381,11 +517,7 @@ function fileSize(bytes?: number | null) {
   place-items: center;
   background: rgba(10, 14, 20, 0.82);
 }
-.im-lightbox img {
-  max-width: 88vw;
-  max-height: 88vh;
-  border-radius: 8px;
-}
+.im-lightbox img { max-width: 88vw; max-height: 88vh; border-radius: 8px; }
 .im-lightbox-close {
   position: absolute;
   top: 20px;
@@ -400,117 +532,7 @@ function fileSize(bytes?: number | null) {
   color: #fff;
   cursor: pointer;
 }
-.im-bubble-text {
-  font-size: 14px;
-  line-height: 22px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-.im-bubble-mention {
-  color: var(--hw-primary);
-  font-weight: 500;
-}
-.im-bubble.right .im-bubble-mention { color: #ffe98a; font-weight: 600; }
-.im-bubble-quote {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
-  border: 1px solid var(--hw-track);
-  border-radius: 10px;
-  background: var(--hw-card);
-  text-align: left;
-  cursor: pointer;
-  max-width: 100%;
-  transition: background 0.15s;
-}
-.im-bubble-quote:hover { background: var(--hw-chip); }
-.im-bubble-quote-icon {
-  display: grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 999px;
-  background: var(--hw-sky);
-  color: var(--hw-primary);
-  flex: none;
-}
-.im-bubble-quote.right .im-bubble-quote-icon {
-  background: rgba(255, 255, 255, 0.24);
-  color: #fff;
-}
-.im-bubble-quote-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-.im-bubble-quote-copy strong {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--hw-primary);
-}
-.im-bubble-quote-copy em {
-  font-style: normal;
-  font-size: 12px;
-  color: var(--hw-tertiary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.im-bubble-files {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 8px;
-}
-.im-bubble-file {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border: 0;
-  border-radius: 10px;
-  background: var(--hw-card);
-  color: var(--hw-ink);
-  text-align: left;
-  cursor: pointer;
-  max-width: 280px;
-}
-.im-bubble-file-icon {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  background: var(--hw-sky);
-  color: var(--hw-primary);
-  flex: none;
-}
-.im-bubble-file-copy { display: flex; flex-direction: column; min-width: 0; }
-.im-bubble-file-copy strong {
-  font-size: 12px;
-  font-weight: 500;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.im-bubble-file-copy small { font-size: 11px; color: var(--hw-muted); }
-.im-bubble-more {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--hw-muted);
-  cursor: pointer;
-  opacity: 0;
-  flex: none;
-  transition: opacity 0.15s, background 0.15s;
-}
-.im-bubble-line:hover .im-bubble-more { opacity: 1; }
-.im-bubble-more:hover { background: var(--hw-chip); }
+
+@keyframes im-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+@keyframes im-spin { to { transform: rotate(360deg); } }
 </style>
