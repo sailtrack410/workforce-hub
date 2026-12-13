@@ -100,3 +100,34 @@ jobs:
         run: cd hub-web && npm run test
       - name: Build
         run: cd hub-web && npm run build
+
+  # 分支保护唯一要求的检查项。
+  # 上面的检查任务按路径过滤，未命中路径时不会运行（状态为 skipped）；
+  # 若直接把它们设为必需检查，未改动对应目录的 PR 会永远停在等待状态。
+  ci-gate:
+    needs: [detect-changes, server-test, admin-web-check, employee-web-check, hub-web-check]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all required jobs
+        run: |
+          echo "detect-changes=${{ needs.detect-changes.result }}"
+          echo "server-test=${{ needs.server-test.result }}"
+          echo "admin-web-check=${{ needs.admin-web-check.result }}"
+          echo "employee-web-check=${{ needs.employee-web-check.result }}"
+          echo "hub-web-check=${{ needs.hub-web-check.result }}"
+          if [ "${{ needs.detect-changes.result }}" != "success" ]; then
+            echo "::error::变更检测未成功，无法判定需要运行哪些检查"
+            exit 1
+          fi
+          for result in \
+            "${{ needs.server-test.result }}" \
+            "${{ needs.admin-web-check.result }}" \
+            "${{ needs.employee-web-check.result }}" \
+            "${{ needs.hub-web-check.result }}"; do
+            if [ "$result" = "failure" ] || [ "$result" = "cancelled" ]; then
+              echo "::error::存在失败的检查任务"
+              exit 1
+            fi
+          done
+          echo "全部检查通过（skipped 视为未涉及该模块）"
