@@ -120,6 +120,11 @@ workforce:
       enabled: ${AUTH_EMAIL_VERIFY_ENABLED:false}
   file:
     storage-provider: ${FILE_STORAGE_PROVIDER:LOCAL}
+    # 图片派生版本：聊天列表显示缩略图，点开显示预览图，原图仅由用户主动选择时下发
+    image-variant:
+      thumb-edge: ${FILE_IMAGE_THUMB_EDGE:240}
+      preview-edge: ${FILE_IMAGE_PREVIEW_EDGE:1600}
+      jpeg-quality: ${FILE_IMAGE_JPEG_QUALITY:0.82}
   plugin:
     config:
       encryption-key-base64: ${WORKFORCE_PLUGIN_CONFIG_ENCRYPTION_KEY_BASE64:}

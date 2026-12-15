@@ -1,0 +1,145 @@
+package com.workforcehub.file.image;
+
+import com.workforcehub.file.repository.FileObjectRepository;
+import com.workforcehub.file.repository.ImageVariantRow;
+import com.workforcehub.file.storage.StorageObjectResource;
+import com.workforcehub.file.storage.StorageProvider;
+import com.workforcehub.file.storage.StorageProviderRegistry;
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.locks.ReentrantLock;
+
+/**
+ * 图片派生版本服务：为图片类型的文件对象生成缩略图与预览图，并写入与原图相同的存储位置。
+ * <p>
+ * 生成过程不放进数据库事务：读写对象存储耗时不确定，事务只由单条 UPDATE 构成。
+ * 所有失败都只记录状态，不向调用方抛出，由调用方回退到原图。
+ */
+@Service
+public class ImageVariantService {
+
+    private static final Logger log = LoggerFactory.getLogger(ImageVariantService.class);
+
+    private static final String STATUS_SKIPPED = "SKIPPED";
+    private static final String STATUS_FAILED = "FAILED";
+    private static final String THUMB_SUFFIX = ".thumb.";
+    private static final String PREVIEW_SUFFIX = ".preview.";
+
+    private final FileObjectRepository fileObjectRepository;
+    private final StorageProviderRegistry storageProviderRegistry;
+    private final ImageVariantGenerator generator;
+
+    // 解码图片比较占用内存，同一时刻只处理一张，适配小规格服务器
+    private final ReentrantLock lock = new ReentrantLock();
+    private final ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "image-variant-generator");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    public ImageVariantService(FileObjectRepository fileObjectRepository,
+                               StorageProviderRegistry storageProviderRegistry,
+                               ImageVariantGenerator generator) {
+        this.fileObjectRepository = fileObjectRepository;
+        this.storageProviderRegistry = storageProviderRegistry;
+        this.generator = generator;
+    }
+
+    /** 上传完成后在后台生成；生成失败不影响已完成的发送 */
+    public void generateAsync(Long fileObjectId) {
+        executor.execute(() -> ensureVariants(fileObjectId));
+    }
+
+    /**
+     * 确保派生版本已就绪并返回最新状态。
+     * 未处理过或上次失败的文件会在此尝试生成；已跳过或已就绪的直接返回。
+     */
+    public ImageVariantRow ensureVariants(Long fileObjectId) {
+        ImageVariantRow row = fileObjectRepository.findImageVariantById(fileObjectId);
+        if (row == null || !needsGeneration(row)) {
+            return row;
+        }
+        lock.lock();
+        try {
+            row = fileObjectRepository.findImageVariantById(fileObjectId);
+            if (row == null || !needsGeneration(row)) {
+                return row;
+            }
+            generate(row);
+            return fileObjectRepository.findImageVariantById(fileObjectId);
+        } catch (Exception e) {
+            // 多为对象存储读写异常：标记为失败，下次访问时重试
+            log.warn("图片派生版本生成失败 fileObjectId={}", fileObjectId, e);
+            markFailed(fileObjectId);
+            return null;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    // 记录失败状态本身也不能影响调用方：返回 null 表示"状态未知"，调用方按回退原图处理
+    private void markFailed(Long fileObjectId) {
+        try {
+            fileObjectRepository.markImageVariantStatus(fileObjectId, STATUS_FAILED);
+        } catch (RuntimeException e) {
+            log.warn("图片派生版本失败状态写入异常 fileObjectId={}", fileObjectId, e);
+        }
+    }
+
+    private boolean needsGeneration(ImageVariantRow row) {
+        if (row.imageVariantStatus() != null
+            && !STATUS_FAILED.equals(row.imageVariantStatus())) {
+            return false;
+        }
+        String mimeType = row.mimeType();
+        return mimeType != null && mimeType.trim().toLowerCase(Locale.ROOT).startsWith("image/");
+    }
+
+    private void generate(ImageVariantRow row) throws IOException {
+        ImageVariantGenerator.Result result = generator.generate(readSource(row), row.mimeType());
+        if (!ImageVariantGenerator.STATUS_READY.equals(result.status())) {
+            fileObjectRepository.markImageVariantStatus(row.id(), STATUS_SKIPPED);
+            return;
+        }
+        // 对象键由原图对象键推导，迁移存储时可随原图一并搬迁
+        String thumbObjectKey = row.objectKey() + THUMB_SUFFIX + result.thumbnail().extension();
+        String previewObjectKey = result.preview() == null
+            ? null
+            : row.objectKey() + PREVIEW_SUFFIX + result.preview().extension();
+        StorageProvider provider = storageProviderRegistry.require(row.storageProvider());
+        provider.putObject(row.bucketName(), thumbObjectKey, result.thumbnail().bytes(), result.thumbnail().mimeType());
+        if (result.preview() != null) {
+            provider.putObject(row.bucketName(), previewObjectKey, result.preview().bytes(), result.preview().mimeType());
+        }
+        fileObjectRepository.saveImageVariants(
+            row.id(),
+            result.sourceWidth(),
+            result.sourceHeight(),
+            thumbObjectKey,
+            result.thumbnail().bytes().length,
+            previewObjectKey,
+            result.preview() == null ? null : (long) result.preview().bytes().length
+        );
+    }
+
+    private byte[] readSource(ImageVariantRow row) throws IOException {
+        StorageObjectResource object = storageProviderRegistry.require(row.storageProvider())
+            .loadObject(row.bucketName(), row.objectKey());
+        try (InputStream inputStream = object.resource().getInputStream()) {
+            return inputStream.readAllBytes();
+        }
+    }
+
+    @PreDestroy
+    void shutdown() {
+        executor.shutdownNow();
+    }
+}
