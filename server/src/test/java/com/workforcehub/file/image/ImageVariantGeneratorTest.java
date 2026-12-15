@@ -86,6 +86,21 @@ class ImageVariantGeneratorTest {
     }
 
     @Test
+    void imageNotLargerThanThumbnailEdgeIsReEncodedAtOriginalSize() throws IOException {
+        // 尺寸不超过缩略图边长、但体积偏大的图片：尺寸保持不变，只做重新压缩
+        properties.setSkipBelowBytes(64);
+        byte[] source = png(200, 100, false);
+
+        ImageVariantGenerator.Result result = generator.generate(source, "image/png");
+
+        assertEquals(ImageVariantGenerator.STATUS_READY, result.status());
+        assertEquals(200, result.thumbnail().width());
+        assertEquals(100, result.thumbnail().height());
+        assertNull(result.preview());
+        assertEquals(200, ImageIO.read(new ByteArrayInputStream(result.thumbnail().bytes())).getWidth());
+    }
+
+    @Test
     void nonImageAndUndecodableContentAreSkipped() {
         assertEquals(ImageVariantGenerator.STATUS_SKIPPED,
             generator.generate("plain text".getBytes(StandardCharsets.UTF_8), "text/plain").status());
