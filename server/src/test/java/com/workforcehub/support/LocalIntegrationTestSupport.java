@@ -139,6 +139,7 @@ public abstract class LocalIntegrationTestSupport {
             deleteIfExists(jdbcTemplate, "agt_task_timeout_job_run");
             deleteIfExists(jdbcTemplate, "sys_job_lock");
             deleteIfExists(jdbcTemplate, "im_event_outbox");
+            deleteIfExists(jdbcTemplate, "im_group_notice");
             deleteIfExists(jdbcTemplate, "ops_alert_resolution");
             deleteIfExists(jdbcTemplate, "ops_alert_rule");
             deleteIfExists(jdbcTemplate, "ops_alert_channel");
