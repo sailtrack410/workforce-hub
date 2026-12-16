@@ -24,6 +24,9 @@ jobs:
           filters: |
             server:
               - 'server/**'
+              - 'plugin-sdk/**'
+              # CI 配置本身变更时也要执行后端测试，否则新的配置无从验证
+              - '.github/workflows/**'
             admin-web:
               - 'admin-web/**'
               - 'shared-web/**'
@@ -37,6 +40,43 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.server == 'true'
     runs-on: ubuntu-latest
+    # 119 个测试类中有 45 个需要连接真实的 MySQL 与 Redis。
+    # 这里使用随本次运行创建、运行结束即销毁的容器，口令是 CI 专用的临时值，不是真实凭证。
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci-mysql-password
+          TZ: Asia/Shanghai
+        command: --default-time-zone=+08:00
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -pci-mysql-password"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        env:
+          TZ: Asia/Shanghai
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # 与 docker-compose.yml 一致：部署环境全部运行在东八区。
+      # 数据库连接串固定 serverTimezone=Asia/Shanghai，CI 默认 UTC 会让读写时间相差 8 小时。
+      TZ: Asia/Shanghai
+      TEST_DB_HOST: 127.0.0.1
+      TEST_DB_PORT: "3306"
+      TEST_DB_USER: root
+      TEST_DB_PASSWORD: ci-mysql-password
+      TEST_REDIS_HOST: 127.0.0.1
+      TEST_REDIS_PORT: "6379"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -45,7 +85,9 @@ jobs:
           java-version: '17'
           cache: maven
       - name: Run backend tests
-        run: cd server && mvn -B test
+        # server 依赖同仓库的 plugin-sdk 模块，该模块没有发布到任何仓库，
+        # 必须从根目录连同依赖模块一起构建，不能只进入 server 目录单独构建。
+        run: mvn -B test -pl server -am
 
   admin-web-check:
     needs: detect-changes
