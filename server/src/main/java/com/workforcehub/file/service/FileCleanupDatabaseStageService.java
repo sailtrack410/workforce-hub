@@ -158,7 +158,8 @@ public class FileCleanupDatabaseStageService {
 
     public void markUnreferencedFileObjectsForDeletion(String jobRunId, String itemType, LocalDateTime now) {
         List<FileObjectCleanupRow> rows = jdbcTemplate.query("""
-            SELECT fo.id, fo.storage_provider, fo.bucket_name, fo.object_key
+            SELECT fo.id, fo.storage_provider, fo.bucket_name, fo.object_key,
+                   fo.thumb_object_key, fo.preview_object_key
             FROM sys_file_object fo
             WHERE fo.is_deleted = 0
               AND fo.cleanup_after IS NOT NULL
@@ -173,7 +174,9 @@ public class FileCleanupDatabaseStageService {
                 rs.getLong("id"),
                 rs.getString("storage_provider"),
                 rs.getString("bucket_name"),
-                rs.getString("object_key")
+                rs.getString("object_key"),
+                rs.getString("thumb_object_key"),
+                rs.getString("preview_object_key")
             ),
             now
         );
@@ -197,6 +200,20 @@ public class FileCleanupDatabaseStageService {
                     row.bucketName(),
                     row.objectKey()
                 );
+                // 缩略图与预览图随原图一并清理
+                for (String variantKey : new String[] {row.thumbObjectKey(), row.previewObjectKey()}) {
+                    if (variantKey != null) {
+                        physicalService.createDetail(
+                            jobRunId,
+                            itemType,
+                            "FILE_OBJECT",
+                            row.id(),
+                            row.storageProvider(),
+                            row.bucketName(),
+                            variantKey
+                        );
+                    }
+                }
             }
         }
     }
@@ -253,7 +270,9 @@ public class FileCleanupDatabaseStageService {
         Long id,
         String storageProvider,
         String bucketName,
-        String objectKey
+        String objectKey,
+        String thumbObjectKey,
+        String previewObjectKey
     ) {}
 }
 

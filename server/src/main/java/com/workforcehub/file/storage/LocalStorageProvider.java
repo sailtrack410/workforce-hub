@@ -88,6 +88,17 @@ public class LocalStorageProvider implements StorageProvider {
     }
 
     @Override
+    public void putObject(String bucketName, String objectKey, byte[] content, String mimeType) {
+        Path path = objectPath(objectKey);
+        try {
+            Files.createDirectories(path.getParent());
+            Files.write(path, content);
+        } catch (Exception e) {
+            throw new BizException(500, "文件对象写入失败");
+        }
+    }
+
+    @Override
     public void deleteObject(String bucketName, String objectKey) {
         Path path = objectPath(objectKey);
         try {
