@@ -72,6 +72,71 @@ public class FileObjectRepository {
         return rows.isEmpty() ? null : rows.get(0);
     }
 
+    /** 文件对象及其图片派生版本信息；不存在或已删除时返回 null */
+    public ImageVariantRow findImageVariantById(Long fileObjectId) {
+        List<ImageVariantRow> rows = jdbcTemplate.query("""
+            SELECT id, storage_provider, bucket_name, object_key, file_size, mime_type,
+                   image_width, image_height,
+                   thumb_object_key, thumb_file_size,
+                   preview_object_key, preview_file_size,
+                   image_variant_status
+            FROM sys_file_object
+            WHERE id = ? AND is_deleted = 0
+            """,
+            (rs, rowNum) -> new ImageVariantRow(
+                rs.getLong("id"),
+                rs.getString("storage_provider"),
+                rs.getString("bucket_name"),
+                rs.getString("object_key"),
+                rs.getObject("file_size") == null ? null : rs.getLong("file_size"),
+                rs.getString("mime_type"),
+                rs.getObject("image_variant_status") == null ? null : rs.getString("image_variant_status"),
+                rs.getString("thumb_object_key"),
+                rs.getString("preview_object_key"),
+                rs.getObject("preview_file_size") == null ? null : rs.getLong("preview_file_size")
+            ),
+            fileObjectId
+        );
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    public void markImageVariantStatus(Long fileObjectId, String status) {
+        jdbcTemplate.update(
+            "UPDATE sys_file_object SET image_variant_status = ? WHERE id = ? AND (image_variant_status IS NULL OR image_variant_status = 'FAILED')",
+            status,
+            fileObjectId
+        );
+    }
+
+    public void saveImageVariants(Long fileObjectId,
+                                  int imageWidth,
+                                  int imageHeight,
+                                  String thumbObjectKey,
+                                  long thumbFileSize,
+                                  String previewObjectKey,
+                                  Long previewFileSize) {
+        jdbcTemplate.update("""
+            UPDATE sys_file_object
+            SET image_width = ?,
+                image_height = ?,
+                thumb_object_key = ?,
+                thumb_file_size = ?,
+                preview_object_key = ?,
+                preview_file_size = ?,
+                image_variant_status = ?
+            WHERE id = ? AND (image_variant_status IS NULL OR image_variant_status = 'FAILED')
+            """,
+            imageWidth,
+            imageHeight,
+            thumbObjectKey,
+            thumbFileSize,
+            previewObjectKey,
+            previewFileSize,
+            "READY",
+            fileObjectId
+        );
+    }
+
     public void increaseRefCount(Long fileObjectId) {
         jdbcTemplate.update("UPDATE sys_file_object SET ref_count = ref_count + 1 WHERE id = ?", fileObjectId);
     }

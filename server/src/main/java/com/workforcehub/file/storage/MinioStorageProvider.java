@@ -5,6 +5,7 @@ import io.minio.GetObjectArgs;
 import io.minio.GetObjectResponse;
 import io.minio.GetPresignedObjectUrlArgs;
 import io.minio.MinioClient;
+import io.minio.PutObjectArgs;
 import io.minio.RemoveObjectArgs;
 import io.minio.StatObjectArgs;
 import io.minio.StatObjectResponse;
@@ -14,6 +15,7 @@ import org.springframework.core.io.InputStreamResource;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
+import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.security.MessageDigest;
 import java.util.HexFormat;
@@ -113,6 +115,20 @@ public class MinioStorageProvider implements StorageProvider {
             return new StorageObjectResource(new InputStreamResource(object), stat.size());
         } catch (Exception e) {
             throw new BizException(404, "文件对象不存在");
+        }
+    }
+
+    @Override
+    public void putObject(String bucketName, String objectKey, byte[] content, String mimeType) {
+        try {
+            minioClient.putObject(PutObjectArgs.builder()
+                .bucket(bucketName)
+                .object(objectKey)
+                .stream(new ByteArrayInputStream(content), content.length, -1)
+                .contentType(mimeType)
+                .build());
+        } catch (Exception e) {
+            throw new BizException(500, "MinIO文件对象写入失败");
         }
     }
 
