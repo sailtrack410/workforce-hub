@@ -2,6 +2,7 @@ package com.workforcehub.plugin;
 
 import com.workforcehub.auth.security.AdminPermissionFilter;
 import com.workforcehub.auth.security.AdminUserDetailsService;
+import com.workforcehub.auth.security.DesktopSessionFilter;
 import com.workforcehub.auth.security.EmployeeUserDetailsService;
 import com.workforcehub.auth.security.UserTypePathFilter;
 import com.workforcehub.auth.security.SessionValidityFilter;
@@ -90,6 +91,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
     UserTypePathFilter.class,
     AdminPermissionFilter.class,
     SessionValidityFilter.class,
+    DesktopSessionFilter.class,
     InvocationContextBinder.class,
     PluginParamValidator.class,
     PluginLifecycleGuard.class,

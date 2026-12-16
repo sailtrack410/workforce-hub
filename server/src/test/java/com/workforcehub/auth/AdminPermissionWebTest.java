@@ -5,6 +5,7 @@ import com.workforcehub.auth.dto.CurrentUserResponse;
 import com.workforcehub.auth.security.AdminPermissionFilter;
 import com.workforcehub.auth.security.AdminUserDetails;
 import com.workforcehub.auth.security.AdminUserDetailsService;
+import com.workforcehub.auth.security.DesktopSessionFilter;
 import com.workforcehub.auth.security.EmployeeUserDetails;
 import com.workforcehub.auth.security.EmployeeUserDetailsService;
 import com.workforcehub.auth.security.UserTypePathFilter;
@@ -56,7 +57,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
     AdminAuthController.class})
 @ContextConfiguration(classes = {AdminAlertController.class, AdminImOutboxController.class,
     AdminSystemController.class, AdminAuthController.class, SecurityConfig.class,
-    UserTypePathFilter.class, AdminPermissionFilter.class, SessionValidityFilter.class})
+    UserTypePathFilter.class, AdminPermissionFilter.class, SessionValidityFilter.class,
+    DesktopSessionFilter.class})
 class AdminPermissionWebTest {
 
     @Autowired private MockMvc mvc;
