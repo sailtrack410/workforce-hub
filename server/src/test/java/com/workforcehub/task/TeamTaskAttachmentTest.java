@@ -6,6 +6,7 @@ import com.workforcehub.common.util.DatabaseIdGenerator;
 import com.workforcehub.file.repository.AttachmentRefRepository;
 import com.workforcehub.file.repository.AttachmentRow;
 import com.workforcehub.file.repository.DownloadAttachmentRow;
+import com.workforcehub.file.image.ImageVariantService;
 import com.workforcehub.file.service.DownloadTicketExecutionService;
 import com.workforcehub.file.storage.StorageObjectResource;
 import com.workforcehub.file.storage.StorageProvider;
@@ -52,8 +53,8 @@ class TeamTaskAttachmentTest {
         jdbc.update("INSERT INTO sys_file_object (id,file_size,mime_type,scan_status) VALUES (7,3,'text/plain','CLEAN')");
         jdbc.execute("""
             CREATE TABLE sys_download_ticket (id BIGINT PRIMARY KEY, ticket_no VARCHAR(64), attachment_ref_id BIGINT,
-              requester_type VARCHAR(32), requester_id BIGINT, download_type VARCHAR(32), download_url VARCHAR(512),
-              expire_at DATETIME, status VARCHAR(32), updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)
+              requester_type VARCHAR(32), requester_id BIGINT, download_type VARCHAR(32), image_variant VARCHAR(16),
+              download_url VARCHAR(512), expire_at DATETIME, status VARCHAR(32), updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)
             """);
         jdbc.update("INSERT INTO team_task (task_id,title,creator_id,assignee_id) VALUES (101,'任务',1,2),(102,'任务2',1,2)");
         refs = mock(AttachmentRefRepository.class); provider = mock(StorageProvider.class);
@@ -61,8 +62,13 @@ class TeamTaskAttachmentTest {
         when(provider.loadObject("files", "safe/key")).thenReturn(new StorageObjectResource(new ByteArrayResource(new byte[]{1,2,3}), 3L));
         when(refs.getAttachmentOrThrow(9L)).thenReturn(upload(1L, "CLEAN"));
         when(refs.getDownloadAttachmentOrThrow(9L)).thenReturn(download("CLEAN", 0));
+        ImageVariantService imageVariants = mock(ImageVariantService.class);
+        when(imageVariants.loadForDownload(any(), anyString(), anyString(), anyString(), any(), any())).thenAnswer(inv -> {
+            StorageObjectResource resource = provider.loadObject(inv.getArgument(2), inv.getArgument(3));
+            return new ImageVariantService.DownloadObject(resource, inv.getArgument(4), resource.size());
+        });
         service = new TeamTaskAttachmentService(jdbc, new TeamTaskService(new TeamTaskRepository(jdbc)), refs,
-            new StorageProviderRegistry(List.of(provider)), new DownloadTicketExecutionService(jdbc));
+            new StorageProviderRegistry(List.of(provider)), new DownloadTicketExecutionService(jdbc), imageVariants);
         employee(1);
     }
     @AfterEach

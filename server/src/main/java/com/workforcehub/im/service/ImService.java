@@ -13,6 +13,7 @@ import com.workforcehub.file.dto.CreateDownloadTicketRequest;
 import com.workforcehub.file.dto.DownloadFileResult;
 import com.workforcehub.file.dto.DownloadTicketResponse;
 import com.workforcehub.file.repository.DownloadAttachmentRow;
+import com.workforcehub.file.image.ImageVariantService;
 import com.workforcehub.file.repository.AttachmentRefRepository;
 import com.workforcehub.file.service.DownloadTicketExecutionService;
 import com.workforcehub.file.storage.StorageObjectResource;
@@ -81,6 +82,7 @@ public class ImService {
     private final ImGroupService imGroupService;
     private final AgentRepository agentRepository;
     private final OpenAiCompatibleAgentModelClient agentModelClient;
+    private final ImageVariantService imageVariantService;
 
     public ImService(ImRepository imRepository,
                      ImMessageRepository imMessageRepository,
@@ -92,7 +94,8 @@ public class ImService {
                      ImAgentConversationService imAgentConversationService,
                      ImGroupService imGroupService,
                      AgentRepository agentRepository,
-                     OpenAiCompatibleAgentModelClient agentModelClient) {
+                     OpenAiCompatibleAgentModelClient agentModelClient,
+                     ImageVariantService imageVariantService) {
         this.imRepository = imRepository;
         this.imMessageRepository = imMessageRepository;
         this.objectMapper = objectMapper;
@@ -104,6 +107,7 @@ public class ImService {
         this.imGroupService = imGroupService;
         this.agentRepository = agentRepository;
         this.agentModelClient = agentModelClient;
+        this.imageVariantService = imageVariantService;
     }
 
     public List<ImConversationSummaryResponse> listCurrentEmployeeConversations(String beforeLastMessageAt,
@@ -525,6 +529,7 @@ public class ImService {
         String ticketNo = "IMDL" + ticketId;
         LocalDateTime expireAt = LocalDateTime.now().plusMinutes(10);
         String downloadUrl = "/api/employee/im/attachments/download/" + ticketNo;
+        String imageVariant = ImageVariantService.normalizeDownloadVariant(request.getImageVariant());
         imRepository.insertDownloadTicket(
             ticketId,
             ticketNo,
@@ -532,7 +537,8 @@ public class ImService {
             userId,
             downloadUrl,
             blankToNull(request.getReason()),
-            expireAt
+            expireAt,
+            imageVariant
         );
         imRepository.insertAudit(
             "USER",
@@ -590,9 +596,14 @@ public class ImService {
 
         DownloadAttachmentRow downloadAttachment = attachmentRefRepository.getDownloadAttachmentOrThrow(ticket.attachmentRefId());
         ensureDownloadableMessageAttachment(downloadAttachment, message.messageId());
+        ImageVariantService.DownloadObject object = imageVariantService.loadForDownload(
+            ticket.attachmentRefId(),
+            downloadAttachment.storageProvider(),
+            downloadAttachment.bucketName(),
+            downloadAttachment.objectKey(),
+            downloadAttachment.mimeType(),
+            ticket.imageVariant());
         downloadTicketExecutionService.claimActiveTicket(ticket.id());
-        StorageObjectResource resource = storageProviderRegistry.require(downloadAttachment.storageProvider())
-            .loadObject(downloadAttachment.bucketName(), downloadAttachment.objectKey());
         imRepository.insertAudit(
             "USER",
             userId,
@@ -607,10 +618,10 @@ public class ImService {
             )
         );
         return new DownloadFileResult(
-            resource.resource(),
+            object.resource().resource(),
             downloadAttachment.displayName(),
-            downloadAttachment.mimeType(),
-            resource.size()
+            object.mimeType(),
+            object.size()
         );
     }
 

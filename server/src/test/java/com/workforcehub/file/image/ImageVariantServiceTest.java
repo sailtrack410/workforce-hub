@@ -1,6 +1,8 @@
 package com.workforcehub.file.image;
 
 import com.workforcehub.common.exception.BizException;
+import com.workforcehub.file.repository.AttachmentRefRepository;
+import com.workforcehub.file.repository.AttachmentRow;
 import com.workforcehub.file.repository.FileObjectRepository;
 import com.workforcehub.file.repository.ImageVariantRow;
 import com.workforcehub.file.storage.StorageObjectResource;
@@ -43,6 +45,8 @@ class ImageVariantServiceTest {
     @Mock
     private FileObjectRepository fileObjectRepository;
     @Mock
+    private AttachmentRefRepository attachmentRefRepository;
+    @Mock
     private StorageProviderRegistry storageProviderRegistry;
     @Mock
     private StorageProvider storageProvider;
@@ -51,7 +55,7 @@ class ImageVariantServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new ImageVariantService(fileObjectRepository, storageProviderRegistry,
+        service = new ImageVariantService(fileObjectRepository, attachmentRefRepository, storageProviderRegistry,
             new ImageVariantGenerator(new ImageVariantProperties()));
         when(storageProviderRegistry.require("LOCAL")).thenReturn(storageProvider);
     }
@@ -134,6 +138,119 @@ class ImageVariantServiceTest {
         assertNull(service.ensureVariants(FILE_OBJECT_ID));
 
         verify(storageProvider, never()).loadObject(any(), any());
+    }
+
+
+    @Test
+    void normalizeDownloadVariantAcceptsOnlyThumbPreviewOrOriginal() {
+        assertNull(ImageVariantService.normalizeDownloadVariant(null));
+        assertNull(ImageVariantService.normalizeDownloadVariant(" "));
+        assertNull(ImageVariantService.normalizeDownloadVariant("original"));
+        assertEquals("THUMB", ImageVariantService.normalizeDownloadVariant("thumb"));
+        assertEquals("PREVIEW", ImageVariantService.normalizeDownloadVariant(" PREVIEW "));
+        BizException failure = org.junit.jupiter.api.Assertions.assertThrows(BizException.class,
+            () -> ImageVariantService.normalizeDownloadVariant("FULL"));
+        assertEquals(400, failure.getHttpStatus().value());
+    }
+
+    @Test
+    void noVariantReturnsOriginalObject() {
+        byte[] original = {1, 2, 3};
+        when(storageProvider.loadObject("local", "2026/12/a.png"))
+            .thenReturn(new StorageObjectResource(new ByteArrayResource(original), 3L));
+
+        ImageVariantService.DownloadObject object = service.loadForDownload(
+            88L, "LOCAL", "local", "2026/12/a.png", "image/png", null);
+
+        assertEquals(3L, object.size());
+        assertEquals("image/png", object.mimeType());
+        verify(attachmentRefRepository, never()).getAttachmentOrThrow(any());
+        verify(fileObjectRepository, never()).findImageVariantById(any());
+    }
+
+    @Test
+    void thumbVariantReturnsSmallObjectWithJpegMime() {
+        byte[] thumb = {9, 8, 7, 6};
+        stubAttachment();
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(readyRow());
+        when(storageProvider.loadObject("local", "2026/12/a.png.thumb.jpg"))
+            .thenReturn(new StorageObjectResource(new ByteArrayResource(thumb), 4L));
+
+        ImageVariantService.DownloadObject object = service.loadForDownload(
+            88L, "LOCAL", "local", "2026/12/a.png", "image/png", "THUMB");
+
+        assertEquals(4L, object.size());
+        assertEquals("image/jpeg", object.mimeType());
+    }
+
+    @Test
+    void previewVariantReturnsPreviewObjectWithPngMime() {
+        byte[] preview = {9, 8, 7, 6, 5};
+        stubAttachment();
+        ImageVariantRow row = new ImageVariantRow(FILE_OBJECT_ID, "LOCAL", "local", "2026/12/a.png", 1_500_000L,
+            "image/png", "READY", "2026/12/a.png.thumb.png", "2026/12/a.png.preview.png", 200L);
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(row);
+        when(storageProvider.loadObject("local", "2026/12/a.png.preview.png"))
+            .thenReturn(new StorageObjectResource(new ByteArrayResource(preview), 5L));
+
+        ImageVariantService.DownloadObject object = service.loadForDownload(
+            88L, "LOCAL", "local", "2026/12/a.png", "image/png", "PREVIEW");
+
+        assertEquals(5L, object.size());
+        assertEquals("image/png", object.mimeType());
+    }
+
+    @Test
+    void nonImageFallsBackToOriginalEvenWhenVariantRequested() {
+        when(storageProvider.loadObject("local", "2026/12/a.png"))
+            .thenReturn(new StorageObjectResource(new ByteArrayResource(new byte[] {1}), 1L));
+
+        ImageVariantService.DownloadObject object = service.loadForDownload(
+            88L, "LOCAL", "local", "2026/12/a.png", "application/pdf", "THUMB");
+
+        assertEquals("application/pdf", object.mimeType());
+        verify(attachmentRefRepository, never()).getAttachmentOrThrow(any());
+    }
+
+    @Test
+    void skippedVariantFallsBackToOriginal() {
+        stubAttachment();
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(rowWithStatus("SKIPPED"));
+        when(storageProvider.loadObject("local", "2026/12/a.png"))
+            .thenReturn(new StorageObjectResource(new ByteArrayResource(new byte[] {1, 2}), 2L));
+
+        ImageVariantService.DownloadObject object = service.loadForDownload(
+            88L, "LOCAL", "local", "2026/12/a.png", "image/png", "THUMB");
+
+        assertEquals(2L, object.size());
+        assertEquals("image/png", object.mimeType());
+    }
+
+    @Test
+    void failedVariantLoadFallsBackToOriginal() {
+        stubAttachment();
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(readyRow());
+        when(storageProvider.loadObject("local", "2026/12/a.png.thumb.jpg"))
+            .thenThrow(new BizException(404, "文件对象不存在"));
+        when(storageProvider.loadObject("local", "2026/12/a.png"))
+            .thenReturn(new StorageObjectResource(new ByteArrayResource(new byte[] {1, 2, 3}), 3L));
+
+        ImageVariantService.DownloadObject object = service.loadForDownload(
+            88L, "LOCAL", "local", "2026/12/a.png", "image/png", "THUMB");
+
+        assertEquals(3L, object.size());
+        assertEquals("image/png", object.mimeType());
+    }
+
+    private void stubAttachment() {
+        when(attachmentRefRepository.getAttachmentOrThrow(88L)).thenReturn(new AttachmentRow(
+            88L, FILE_OBJECT_ID, "PERSONAL_FILE", null, "a.png", "USER", 1L,
+            null, null, null, 0, "image/png", 1_500_000L, "sha", "CLEAN"));
+    }
+
+    private static ImageVariantRow readyRow() {
+        return new ImageVariantRow(FILE_OBJECT_ID, "LOCAL", "local", "2026/12/a.png", 1_500_000L,
+            "image/png", "READY", "2026/12/a.png.thumb.jpg", "2026/12/a.png.preview.jpg", 180_000L);
     }
 
     private void stubRow(ImageVariantRow first, ImageVariantRow afterUpdate) {

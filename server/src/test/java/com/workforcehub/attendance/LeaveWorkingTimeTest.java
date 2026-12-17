@@ -59,7 +59,7 @@ class LeaveWorkingTimeTest {
         attendance = new AttendanceService(repository, leave, clocks, null, null);
         WorkflowRepository workflows = mock(WorkflowRepository.class);
         when(workflows.existsActiveLeaveType(2L)).thenReturn(true);
-        workflow = new WorkflowService(workflows,null,null,null,null,null,leave,attendance,null,null,null);
+        workflow = new WorkflowService(workflows,null,null,null,null,null,leave,attendance,null,null,null,null);
         WfhUserDetails principal = mock(WfhUserDetails.class);
         when(principal.getUserId()).thenReturn(1L);
         SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(principal,null,List.of()));

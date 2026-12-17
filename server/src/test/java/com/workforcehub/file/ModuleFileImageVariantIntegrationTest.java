@@ -34,8 +34,10 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Random;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.cookie;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -148,6 +150,114 @@ class ModuleFileImageVariantIntegrationTest extends LocalIntegrationTestSupport 
         assertTrue(keys.contains(objectKey));
         assertTrue(keys.contains(objectKey + ".thumb.jpg"));
         assertTrue(keys.contains(objectKey + ".preview.jpg"));
+    }
+
+
+    @Test
+    @DisplayName("缩略图档位下载返回缩略图（JPEG，体积远小于原图）")
+    void thumbnailTicketDownloadsSmallJpeg() throws Exception {
+        byte[] screenshot = screenshotLikeImage(3200, 2000);
+        long fileObjectId = uploadImage(screenshot, "缩略图-截图.png", "image/png");
+        assertEquals("READY", awaitVariantStatus(fileObjectId));
+        long attachmentRefId = attachmentRefIdOf(fileObjectId);
+        Cookie session = loginEmployee();
+
+        String downloadUrl = createDownloadTicket(session, attachmentRefId, "INLINE", "THUMB");
+        MvcResult download = mockMvc.perform(get(downloadUrl).cookie(session))
+            .andExpect(status().isOk())
+            .andReturn();
+
+        assertEquals("image/jpeg", download.getResponse().getContentType());
+        byte[] body = download.getResponse().getContentAsByteArray();
+        BufferedImage thumbnail = ImageIO.read(new ByteArrayInputStream(body));
+        assertEquals(240, thumbnail.getWidth());
+        assertEquals(150, thumbnail.getHeight());
+        assertTrue(body.length * 20 < screenshot.length,
+            "缩略图应远小于原图: " + body.length + " / " + screenshot.length);
+    }
+
+    @Test
+    @DisplayName("预览图档位下载返回预览图；缺省档位仍返回原图")
+    void previewTicketDownloadsPreviewAndDefaultReturnsOriginal() throws Exception {
+        byte[] screenshot = screenshotLikeImage(3200, 2000);
+        long fileObjectId = uploadImage(screenshot, "预览图-截图.png", "image/png");
+        assertEquals("READY", awaitVariantStatus(fileObjectId));
+        long attachmentRefId = attachmentRefIdOf(fileObjectId);
+        Cookie session = loginEmployee();
+
+        String previewUrl = createDownloadTicket(session, attachmentRefId, "INLINE", "PREVIEW");
+        MvcResult preview = mockMvc.perform(get(previewUrl).cookie(session))
+            .andExpect(status().isOk())
+            .andReturn();
+        assertEquals("image/jpeg", preview.getResponse().getContentType());
+        byte[] previewBody = preview.getResponse().getContentAsByteArray();
+        BufferedImage image = ImageIO.read(new ByteArrayInputStream(previewBody));
+        assertEquals(1600, image.getWidth());
+        assertEquals(1000, image.getHeight());
+        assertTrue(previewBody.length < screenshot.length / 2,
+            "预览图应明显小于原图: " + previewBody.length + " / " + screenshot.length);
+
+        String originalUrl = createDownloadTicket(session, attachmentRefId, "INLINE", null);
+        MvcResult original = mockMvc.perform(get(originalUrl).cookie(session))
+            .andExpect(status().isOk())
+            .andReturn();
+        assertEquals("image/png", original.getResponse().getContentType());
+        assertArrayEquals(screenshot, original.getResponse().getContentAsByteArray());
+    }
+
+    @Test
+    @DisplayName("非图片文件请求图片档位时回退原图")
+    void nonImageWithVariantFallsBackToOriginal() throws Exception {
+        byte[] content = "plain text".getBytes(StandardCharsets.UTF_8);
+        long fileObjectId = uploadFile(content, "说明-回退.txt", "text/plain");
+        long attachmentRefId = attachmentRefIdOf(fileObjectId);
+        Cookie session = loginEmployee();
+
+        String downloadUrl = createDownloadTicket(session, attachmentRefId, "INLINE", "THUMB");
+        MvcResult download = mockMvc.perform(get(downloadUrl).cookie(session))
+            .andExpect(status().isOk())
+            .andReturn();
+
+        assertTrue(download.getResponse().getContentType().startsWith("text/plain"));
+        assertArrayEquals(content, download.getResponse().getContentAsByteArray());
+    }
+
+    @Test
+    @DisplayName("不支持的图片档位被拒绝")
+    void invalidVariantIsRejected() throws Exception {
+        byte[] content = "plain text".getBytes(StandardCharsets.UTF_8);
+        long fileObjectId = uploadFile(content, "说明-非法档位.txt", "text/plain");
+        long attachmentRefId = attachmentRefIdOf(fileObjectId);
+        Cookie session = loginEmployee();
+
+        mockMvc.perform(post("/api/employee/files/{attachmentRefId}/download-tickets", attachmentRefId)
+                .cookie(session)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                    {"downloadType": "INLINE", "imageVariant": "FULL"}
+                    """))
+            .andExpect(status().isBadRequest());
+    }
+
+    private long attachmentRefIdOf(long fileObjectId) {
+        return jdbcTemplate.queryForObject(
+            "SELECT id FROM sys_attachment_ref WHERE file_object_id = ? AND is_deleted = 0 LIMIT 1",
+            Long.class, fileObjectId);
+    }
+
+    private String createDownloadTicket(Cookie session, long attachmentRefId, String downloadType,
+                                        String imageVariant) throws Exception {
+        String variantPart = imageVariant == null ? "" : ", \"imageVariant\": \"" + imageVariant + "\"";
+        MvcResult result = mockMvc.perform(post("/api/employee/files/{attachmentRefId}/download-tickets", attachmentRefId)
+                .cookie(session)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                    {"downloadType": "%s"%s}
+                    """.formatted(downloadType, variantPart)))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(0))
+            .andReturn();
+        return JSON.readTree(result.getResponse().getContentAsString()).path("data").path("downloadUrl").asText();
     }
 
     private long uploadImage(byte[] content, String fileName, String mimeType) throws Exception {

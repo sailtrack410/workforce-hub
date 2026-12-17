@@ -7,6 +7,7 @@ import com.workforcehub.common.util.CurrentUserHolder;
 import com.workforcehub.common.util.TextValues;
 import com.workforcehub.file.dto.CreateDownloadTicketRequest;
 import com.workforcehub.file.dto.DownloadFileResult;
+import com.workforcehub.file.image.ImageVariantService;
 import com.workforcehub.file.dto.DownloadTicketResponse;
 import com.workforcehub.file.repository.AttachmentRefRepository;
 import com.workforcehub.file.repository.AttachmentRow;
@@ -34,17 +35,20 @@ public class FileDownloadService {
     private final DownloadTicketExecutionService downloadTicketExecutionService;
     private final AttachmentRefRepository attachmentRefRepository;
     private final AuditLogWriter auditLogWriter;
+    private final ImageVariantService imageVariantService;
 
     public FileDownloadService(JdbcTemplate jdbcTemplate,
                                StorageProviderRegistry storageProviderRegistry,
                                DownloadTicketExecutionService downloadTicketExecutionService,
                                AttachmentRefRepository attachmentRefRepository,
-                               AuditLogWriter auditLogWriter) {
+                               AuditLogWriter auditLogWriter,
+                               ImageVariantService imageVariantService) {
         this.jdbcTemplate = jdbcTemplate;
         this.storageProviderRegistry = storageProviderRegistry;
         this.downloadTicketExecutionService = downloadTicketExecutionService;
         this.attachmentRefRepository = attachmentRefRepository;
         this.auditLogWriter = auditLogWriter;
+        this.imageVariantService = imageVariantService;
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -66,6 +70,7 @@ public class FileDownloadService {
         if (!ownUpload && !inlineAvatar) {
             throw new BizException(403, "无权访问该文件");
         }
+        String imageVariant = ImageVariantService.normalizeDownloadVariant(request.getImageVariant());
 
         Long ticketId = IdGenerator.nextId();
         String ticketNo = "DL" + ticketId;
@@ -74,15 +79,16 @@ public class FileDownloadService {
         jdbcTemplate.update("""
             INSERT INTO sys_download_ticket
                 (id, ticket_no, attachment_ref_id, requester_type, requester_id,
-                 download_type, download_url, reason, expire_at, status)
+                 download_type, image_variant, download_url, reason, expire_at, status)
             VALUES
-                (?, ?, ?, 'USER', ?, ?, ?, ?, ?, 'ACTIVE')
+                (?, ?, ?, 'USER', ?, ?, ?, ?, ?, ?, 'ACTIVE')
             """,
             ticketId,
             ticketNo,
             attachmentRefId,
             userId,
             downloadType,
+            imageVariant,
             downloadUrl,
             TextValues.blankToNull(request.getReason()),
             expireAt
@@ -128,12 +134,17 @@ public class FileDownloadService {
             throw new BizException(409, "文件已删除");
         }
 
-        StorageObjectResource resource = storageProviderRegistry.require(attachment.storageProvider())
-            .loadObject(attachment.bucketName(), attachment.objectKey());
+        ImageVariantService.DownloadObject object = imageVariantService.loadForDownload(
+            attachment.attachmentRefId(),
+            attachment.storageProvider(),
+            attachment.bucketName(),
+            attachment.objectKey(),
+            attachment.mimeType(),
+            ticket.imageVariant());
         downloadTicketExecutionService.claimActiveTicket(ticket.id());
         auditLogWriter.write("USER", userId, "FILE_DOWNLOAD_EXECUTED", "DOWNLOAD_TICKET", ticket.id(), "SUCCESS",
             "{\"attachmentRefId\":%s}".formatted(attachment.attachmentRefId()));
-        return new DownloadFileResult(resource.resource(), attachment.displayName(), attachment.mimeType(), resource.size());
+        return new DownloadFileResult(object.resource().resource(), attachment.displayName(), object.mimeType(), object.size());
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -147,6 +158,7 @@ public class FileDownloadService {
         if (!"SINGLE".equalsIgnoreCase(request.getDownloadType())) {
             throw new BizException(400, "第一版仅支持单文件下载");
         }
+        String imageVariant = ImageVariantService.normalizeDownloadVariant(request.getImageVariant());
 
         Long ticketId = IdGenerator.nextId();
         String ticketNo = "DL" + ticketId;
@@ -155,14 +167,15 @@ public class FileDownloadService {
         jdbcTemplate.update("""
             INSERT INTO sys_download_ticket
                 (id, ticket_no, attachment_ref_id, requester_type, requester_id,
-                 download_type, download_url, reason, expire_at, status)
+                 download_type, image_variant, download_url, reason, expire_at, status)
             VALUES
-                (?, ?, ?, 'ADMIN', ?, 'SINGLE', ?, ?, ?, 'ACTIVE')
+                (?, ?, ?, 'ADMIN', ?, 'SINGLE', ?, ?, ?, ?, 'ACTIVE')
             """,
             ticketId,
             ticketNo,
             attachmentRefId,
             adminId,
+            imageVariant,
             downloadUrl,
             TextValues.blankToNull(request.getReason()),
             expireAt
@@ -201,12 +214,17 @@ public class FileDownloadService {
             throw new BizException(409, "文件已删除");
         }
 
-        StorageObjectResource resource = storageProviderRegistry.require(attachment.storageProvider())
-            .loadObject(attachment.bucketName(), attachment.objectKey());
+        ImageVariantService.DownloadObject object = imageVariantService.loadForDownload(
+            attachment.attachmentRefId(),
+            attachment.storageProvider(),
+            attachment.bucketName(),
+            attachment.objectKey(),
+            attachment.mimeType(),
+            ticket.imageVariant());
         downloadTicketExecutionService.claimActiveTicket(ticket.id());
         auditLogWriter.write("ADMIN", adminId, "FILE_ADMIN_DOWNLOAD_EXECUTED", "DOWNLOAD_TICKET", ticket.id(), "SUCCESS",
             "{\"attachmentRefId\":%s}".formatted(attachment.attachmentRefId()));
-        return new DownloadFileResult(resource.resource(), attachment.displayName(), attachment.mimeType(), resource.size());
+        return new DownloadFileResult(object.resource().resource(), attachment.displayName(), object.mimeType(), object.size());
     }
 
     private void ensureAdminFileAttachment(AttachmentRow attachment) {
@@ -252,7 +270,7 @@ public class FileDownloadService {
     private DownloadTicketRow getDownloadTicketOrThrow(String ticketNo) {
         List<DownloadTicketRow> rows = jdbcTemplate.query("""
             SELECT id, ticket_no, attachment_ref_id, requester_type, requester_id,
-                   download_type, expire_at, status
+                   download_type, image_variant, expire_at, status
             FROM sys_download_ticket
             WHERE ticket_no = ? AND is_deleted = 0
             """,
@@ -263,6 +281,7 @@ public class FileDownloadService {
                 rs.getString("requester_type"),
                 rs.getLong("requester_id"),
                 rs.getString("download_type"),
+                rs.getString("image_variant"),
                 rs.getTimestamp("expire_at").toLocalDateTime(),
                 rs.getString("status")
             ),
@@ -281,6 +300,7 @@ public class FileDownloadService {
         String requesterType,
         Long requesterId,
         String downloadType,
+        String imageVariant,
         LocalDateTime expireAt,
         String status
     ) {}
