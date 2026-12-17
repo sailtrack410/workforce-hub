@@ -11,7 +11,7 @@ import {
 } from 'lucide-vue-next';
 import HubAvatar from '../base/HubAvatar.vue';
 import { imApi } from '@/api';
-import type { ImMessageAttachment } from '@/api/types';
+import type { ImageVariant, ImMessageAttachment } from '@/api/types';
 import { isImageAttachment, isVideoAttachment, type MessageView } from '@/utils/message';
 import { localMedia } from '@/services/media';
 
@@ -56,36 +56,100 @@ const videoFiles = computed(() => props.message.attachments.filter(isVideoAttach
 const docFiles = computed(() =>
   props.message.attachments.filter((a) => !isImageAttachment(a) && !isVideoAttachment(a)));
 
-/* 图片预览：走 IM 消息附件 INLINE 票证换取可展示 URL（个人文件接口会 403） */
-const previewUrls = ref<Record<string, string>>({});
-const previewFailed = ref<Record<string, boolean>>({});
-const lightboxUrl = ref('');
-async function fetchPreviewUrl(f: ImMessageAttachment) {
+/* 图片按档位取用：气泡铺缩略图（THUMB），点开取预览图（PREVIEW），用户点「查看原图」才取原图。
+   走 IM 消息附件 INLINE 票证换取可展示 URL（个人文件接口会 403）；
+   缓存键按档位区分，三档互不覆盖，原图沿用旧键以复用历史缓存。 */
+interface ImageLightbox {
+  refId: string;
+  file: ImMessageAttachment;
+  previewUrl: string;
+  previewLoading: boolean;
+  originalUrl: string;
+  originalLoading: boolean;
+  originalFailed: boolean;
+}
+const thumbUrls = ref<Record<string, string>>({});
+const thumbFailed = ref<Record<string, boolean>>({});
+const videoUrls = ref<Record<string, string>>({});
+const lightbox = ref<ImageLightbox | null>(null);
+
+function attachmentCacheKey(f: ImMessageAttachment, variant?: ImageVariant) {
+  const base = `im:${props.message.conversationId}:${props.message.id}:${String(f.attachmentRefId)}`;
+  return variant && variant !== 'ORIGINAL' ? `${base}:${variant}` : base;
+}
+async function fetchAttachmentUrl(f: ImMessageAttachment, variant?: ImageVariant) {
+  const cacheKey = attachmentCacheKey(f, variant);
+  const cached = await localMedia(cacheKey);
+  if (cached) return cached;
+  const ticket = await imApi.createMessageAttachmentDownloadTicket(
+    props.message.conversationId, props.message.id, f.attachmentRefId, 'INLINE', variant);
+  const remote = ticket.downloadUrl || ticket.url || imApi.attachmentDownloadUrl(ticket.ticketNo);
+  return await localMedia(cacheKey, remote) || remote;
+}
+async function loadThumb(f: ImMessageAttachment) {
   const key = String(f.attachmentRefId);
-  if (previewUrls.value[key] || previewFailed.value[key]) return;
-  const cacheKey = `im:${props.message.conversationId}:${props.message.id}:${key}`;
+  if (thumbUrls.value[key] || thumbFailed.value[key]) return;
   try {
-    const cached = await localMedia(cacheKey);
-    if (cached) previewUrls.value[key] = cached;
-    const ticket = await imApi.createMessageAttachmentDownloadTicket(
-      props.message.conversationId, props.message.id, f.attachmentRefId, 'INLINE');
-    const remote = ticket.downloadUrl || ticket.url || imApi.attachmentDownloadUrl(ticket.ticketNo);
-    previewUrls.value[key] = await localMedia(cacheKey, remote) || remote;
+    thumbUrls.value[key] = await fetchAttachmentUrl(f, 'THUMB');
   } catch {
-    // 后端限制（需求表 #15：IM 附件票证「第一版仅支持单文件下载」）：降级为占位块
-    previewFailed.value[key] = !previewUrls.value[key];
+    // 换票失败：降级为占位块
+    thumbFailed.value[key] = !thumbUrls.value[key];
   }
 }
+async function openImage(f: ImMessageAttachment) {
+  const refId = String(f.attachmentRefId);
+  lightbox.value = {
+    refId, file: f, previewUrl: '', previewLoading: true,
+    originalUrl: '', originalLoading: false, originalFailed: false,
+  };
+  try {
+    const url = await fetchAttachmentUrl(f, 'PREVIEW');
+    if (lightbox.value?.refId === refId) lightbox.value.previewUrl = url;
+  } catch {
+    // 预览图取不到时仍可通过「查看原图」加载
+  } finally {
+    if (lightbox.value?.refId === refId) lightbox.value.previewLoading = false;
+  }
+}
+function closeLightbox() {
+  lightbox.value = null;
+}
+async function viewOriginal() {
+  const box = lightbox.value;
+  if (!box || box.originalUrl || box.originalLoading) return;
+  box.originalLoading = true;
+  box.originalFailed = false;
+  try {
+    const url = await fetchAttachmentUrl(box.file, 'ORIGINAL');
+    if (lightbox.value === box) box.originalUrl = url;
+  } catch {
+    if (lightbox.value === box) box.originalFailed = true;
+  } finally {
+    if (lightbox.value === box) box.originalLoading = false;
+  }
+}
+function originalLabel(box: ImageLightbox) {
+  if (box.originalLoading) return '正在加载原图…';
+  if (box.originalFailed) return '原图加载失败，重试';
+  const size = fileSize(box.file.fileSize);
+  return size ? `查看原图 ${size}` : '查看原图';
+}
 onMounted(() => {
-  void Promise.allSettled(imageFiles.value.map(fetchPreviewUrl));
+  void Promise.allSettled(imageFiles.value.map(loadThumb));
 });
 function openVideo(f: ImMessageAttachment) {
-  const url = previewUrls.value[String(f.attachmentRefId)];
+  const url = videoUrls.value[String(f.attachmentRefId)];
   if (url) window.open(url, '_blank');
   else emit('attachment', f);
 }
-function ensureVideoUrl(f: ImMessageAttachment) {
-  void fetchPreviewUrl(f);
+async function ensureVideoUrl(f: ImMessageAttachment) {
+  const key = String(f.attachmentRefId);
+  if (videoUrls.value[key]) return;
+  try {
+    videoUrls.value[key] = await fetchAttachmentUrl(f);
+  } catch {
+    // 视频地址获取失败：点击时按附件打开
+  }
 }
 
 /* 文件类型标识：颜色与字形只表达文件类型，不表达操作 */
@@ -147,7 +211,7 @@ function fileSize(bytes?: number | null) {
   if (!bytes) return '';
   if (bytes < 1024) return `${bytes}B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  return `${(bytes / 1024 * 1024).toFixed(1)}MB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
 }
 </script>
 
@@ -186,17 +250,17 @@ function fileSize(bytes?: number | null) {
       <div v-if="imageFiles.length" class="im-media">
         <button
           v-for="f in imageFiles" :key="String(f.attachmentRefId)" type="button"
-          class="im-media-img" :class="{ failed: previewFailed[String(f.attachmentRefId)] }"
+          class="im-media-img" :class="{ failed: thumbFailed[String(f.attachmentRefId)] }"
           :aria-label="`查看图片 ${f.displayName}`"
-          @click="previewUrls[String(f.attachmentRefId)] && (lightboxUrl = previewUrls[String(f.attachmentRefId)])"
+          @click="thumbUrls[String(f.attachmentRefId)] && openImage(f)"
         >
-          <img v-if="previewUrls[String(f.attachmentRefId)]" :src="previewUrls[String(f.attachmentRefId)]" :alt="f.displayName" />
-          <span v-else-if="previewFailed[String(f.attachmentRefId)]" class="im-media-failed">
+          <img v-if="thumbUrls[String(f.attachmentRefId)]" :src="thumbUrls[String(f.attachmentRefId)]" :alt="f.displayName" />
+          <span v-else-if="thumbFailed[String(f.attachmentRefId)]" class="im-media-failed">
             <FileIcon :size="20" :stroke-width="1.6" />
             <em>{{ f.displayName }}</em>
           </span>
           <span v-else class="im-media-loading" />
-          <span v-if="previewUrls[String(f.attachmentRefId)]" class="im-media-zoom" aria-hidden="true">
+          <span v-if="thumbUrls[String(f.attachmentRefId)]" class="im-media-zoom" aria-hidden="true">
             <ZoomIn :size="16" :stroke-width="1.8" />
           </span>
         </button>
@@ -243,9 +307,22 @@ function fileSize(bytes?: number | null) {
     </button>
 
     <Teleport to="body">
-      <div v-if="lightboxUrl" class="im-lightbox" @click="lightboxUrl = ''">
-        <img :src="lightboxUrl" alt="预览" @click.stop />
-        <button type="button" class="im-lightbox-close" aria-label="关闭" @click="lightboxUrl = ''">
+      <div v-if="lightbox" class="im-lightbox" @click="closeLightbox">
+        <img
+          v-if="lightbox.originalUrl || lightbox.previewUrl"
+          :src="lightbox.originalUrl || lightbox.previewUrl" alt="预览" @click.stop
+        />
+        <span v-else-if="lightbox.previewLoading" class="im-lightbox-state">加载中…</span>
+        <span v-else class="im-lightbox-state">预览图加载失败</span>
+        <div v-if="!lightbox.originalUrl" class="im-lightbox-actions" @click.stop>
+          <button
+            type="button" class="im-lightbox-original"
+            :disabled="lightbox.originalLoading" @click="viewOriginal"
+          >
+            {{ originalLabel(lightbox) }}
+          </button>
+        </div>
+        <button type="button" class="im-lightbox-close" aria-label="关闭" @click="closeLightbox">
           <X :size="18" :stroke-width="2" />
         </button>
       </div>
@@ -518,6 +595,24 @@ function fileSize(bytes?: number | null) {
   background: rgba(10, 14, 20, 0.82);
 }
 .im-lightbox img { max-width: 88vw; max-height: 88vh; border-radius: 8px; }
+.im-lightbox-state { font-size: 13px; color: var(--hw-nav-text); }
+.im-lightbox-actions {
+  position: absolute;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+.im-lightbox-original {
+  padding: 7px 16px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  color: var(--hw-on-primary);
+  font-size: 13px;
+  cursor: pointer;
+}
+.im-lightbox-original:hover:not(:disabled) { background: rgba(255, 255, 255, 0.26); }
+.im-lightbox-original:disabled { opacity: 0.6; cursor: default; }
 .im-lightbox-close {
   position: absolute;
   top: 20px;

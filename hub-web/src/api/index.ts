@@ -21,6 +21,7 @@ import type {
   ImGroupNoticeResponse,
   ImGroupProfileResponse,
   ImMessageResponse,
+  ImageVariant,
   LeaveAccountResponse,
   OrgUserDetailResponse,
   OrgUserSummaryResponse,
@@ -114,8 +115,11 @@ export const imApi = {
   createGroupFileDownloadTicket: (conversationId: EntityId, attachmentRefId: EntityId) =>
     http.post<DownloadTicketResponse>(`/api/employee/im/group-conversations/${id(conversationId)}/files/${id(attachmentRefId)}/download-tickets`, { downloadType: 'ATTACHMENT' }),
   attachmentDownloadUrl: (ticketNo: string) => `/api/employee/im/attachments/download/${encodeURIComponent(ticketNo)}`,
-  createMessageAttachmentDownloadTicket: (conversationId: EntityId, messageId: EntityId, attachmentRefId: EntityId, downloadType: 'INLINE' | 'ATTACHMENT' = 'INLINE') =>
-    http.post<DownloadTicketResponse>(`/api/employee/im/conversations/${id(conversationId)}/messages/${id(messageId)}/attachments/${id(attachmentRefId)}/download-tickets`, { downloadType }),
+  createMessageAttachmentDownloadTicket: (conversationId: EntityId, messageId: EntityId, attachmentRefId: EntityId, downloadType: 'INLINE' | 'ATTACHMENT' = 'INLINE', imageVariant?: ImageVariant) =>
+    http.post<DownloadTicketResponse>(
+      `/api/employee/im/conversations/${id(conversationId)}/messages/${id(messageId)}/attachments/${id(attachmentRefId)}/download-tickets`,
+      imageVariant ? { downloadType, imageVariant } : { downloadType },
+    ),
 };
 
 export const contactsApi = {
