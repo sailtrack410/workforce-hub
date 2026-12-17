@@ -11,6 +11,7 @@ import com.workforcehub.attendance.service.AttendanceService;
 import com.workforcehub.common.exception.BizException;
 import com.workforcehub.common.response.PageResult;
 import com.workforcehub.common.util.CurrentUserHolder;
+import com.workforcehub.file.image.ImageVariantService;
 import com.workforcehub.file.dto.CreateDownloadTicketRequest;
 import com.workforcehub.file.dto.DownloadFileResult;
 import com.workforcehub.file.dto.DownloadTicketResponse;
@@ -114,6 +115,7 @@ public class WorkflowService implements WorkflowAgentResultCallback {
     private final ObjectProvider<WorkflowAgentPreReviewTrigger> agentPreReviewTriggerProvider;
     private final ObjectMapper objectMapper;
     private final DomainEventPublisher domainEventPublisher;
+    private final ImageVariantService imageVariantService;
 
     public WorkflowService(WorkflowRepository workflowRepository,
                            OrgDirectoryService orgDirectoryService,
@@ -125,7 +127,8 @@ public class WorkflowService implements WorkflowAgentResultCallback {
                            AttendanceService attendanceService,
                            ObjectProvider<WorkflowAgentPreReviewTrigger> agentPreReviewTriggerProvider,
                            ObjectMapper objectMapper,
-                           DomainEventPublisher domainEventPublisher) {
+                           DomainEventPublisher domainEventPublisher,
+                           ImageVariantService imageVariantService) {
         this.workflowRepository = workflowRepository;
         this.orgDirectoryService = orgDirectoryService;
         this.runtimeService = runtimeService;
@@ -137,6 +140,7 @@ public class WorkflowService implements WorkflowAgentResultCallback {
         this.agentPreReviewTriggerProvider = agentPreReviewTriggerProvider;
         this.objectMapper = objectMapper;
         this.domainEventPublisher = domainEventPublisher;
+        this.imageVariantService = imageVariantService;
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -653,7 +657,8 @@ public class WorkflowService implements WorkflowAgentResultCallback {
             userId,
             downloadUrl,
             blankToNull(request.getReason()),
-            expireAt
+            expireAt,
+            ImageVariantService.normalizeDownloadVariant(request.getImageVariant())
         );
         workflowRepository.insertAudit(
             "USER",
@@ -696,9 +701,14 @@ public class WorkflowService implements WorkflowAgentResultCallback {
         DownloadAttachmentRow attachment = workflowRepository.getDownloadAttachmentOrThrow(ticket.attachmentRefId());
         ensureDownloadableWorkflowAttachment(attachment);
 
+        ImageVariantService.DownloadObject object = imageVariantService.loadForDownload(
+            ticket.attachmentRefId(),
+            attachment.storageProvider(),
+            attachment.bucketName(),
+            attachment.objectKey(),
+            attachment.mimeType(),
+            ticket.imageVariant());
         downloadTicketExecutionService.claimActiveTicket(ticket.id());
-        StorageObjectResource resource = storageProviderRegistry.require(attachment.storageProvider())
-            .loadObject(attachment.bucketName(), attachment.objectKey());
         workflowRepository.insertAudit(
             "USER",
             userId,
@@ -708,7 +718,7 @@ public class WorkflowService implements WorkflowAgentResultCallback {
             "SUCCESS",
             "{\"requestId\":%s,\"attachmentRefId\":%s}".formatted(scope.requestId(), ticket.attachmentRefId())
         );
-        return new DownloadFileResult(resource.resource(), attachment.displayName(), attachment.mimeType(), resource.size());
+        return new DownloadFileResult(object.resource().resource(), attachment.displayName(), object.mimeType(), object.size());
     }
 
     // 审批通过或驳回的统一处理：扣减/释放余额、推进 Flowable 流程、更新业务状态

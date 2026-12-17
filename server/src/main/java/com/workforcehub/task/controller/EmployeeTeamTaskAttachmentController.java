@@ -1,6 +1,7 @@
 package com.workforcehub.task.controller;
 
 import com.workforcehub.common.response.R;
+import com.workforcehub.file.dto.CreateDownloadTicketRequest;
 import com.workforcehub.file.dto.DownloadTicketResponse;
 import com.workforcehub.task.service.TeamTaskAttachmentService;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -28,7 +29,8 @@ public class EmployeeTeamTaskAttachmentController {
     @DeleteMapping("/{attachmentRefId}")
     public R<Void> remove(@PathVariable Long taskId, @PathVariable Long attachmentRefId) { service.remove(taskId, attachmentRefId); return R.ok(null); }
     @PostMapping("/{attachmentRefId}/download-tickets")
-    public R<DownloadTicketResponse> ticket(@PathVariable Long taskId, @PathVariable Long attachmentRefId) { return R.ok(service.createTicket(taskId, attachmentRefId)); }
+    public R<DownloadTicketResponse> ticket(@PathVariable Long taskId, @PathVariable Long attachmentRefId,
+                                            @RequestBody(required = false) CreateDownloadTicketRequest request) { return R.ok(service.createTicket(taskId, attachmentRefId, request)); }
     @GetMapping("/{attachmentRefId}/download/{ticketNo}")
     public ResponseEntity<Resource> download(@PathVariable Long taskId, @PathVariable Long attachmentRefId, @PathVariable String ticketNo) {
         var file = service.download(taskId, attachmentRefId, ticketNo);

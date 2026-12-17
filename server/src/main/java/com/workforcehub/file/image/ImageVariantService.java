@@ -1,5 +1,7 @@
 package com.workforcehub.file.image;
 
+import com.workforcehub.common.exception.BizException;
+import com.workforcehub.file.repository.AttachmentRefRepository;
 import com.workforcehub.file.repository.FileObjectRepository;
 import com.workforcehub.file.repository.ImageVariantRow;
 import com.workforcehub.file.storage.StorageObjectResource;
@@ -9,6 +11,7 @@ import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -28,12 +31,19 @@ public class ImageVariantService {
 
     private static final Logger log = LoggerFactory.getLogger(ImageVariantService.class);
 
+    /** 下载票据上的图片档位：缩略图 / 预览图 */
+    public static final String VARIANT_THUMB = "THUMB";
+    public static final String VARIANT_PREVIEW = "PREVIEW";
+
     private static final String STATUS_SKIPPED = "SKIPPED";
     private static final String STATUS_FAILED = "FAILED";
     private static final String THUMB_SUFFIX = ".thumb.";
     private static final String PREVIEW_SUFFIX = ".preview.";
+    private static final String MIME_JPEG = "image/jpeg";
+    private static final String MIME_PNG = "image/png";
 
     private final FileObjectRepository fileObjectRepository;
+    private final AttachmentRefRepository attachmentRefRepository;
     private final StorageProviderRegistry storageProviderRegistry;
     private final ImageVariantGenerator generator;
 
@@ -46,11 +56,72 @@ public class ImageVariantService {
     });
 
     public ImageVariantService(FileObjectRepository fileObjectRepository,
+                               AttachmentRefRepository attachmentRefRepository,
                                StorageProviderRegistry storageProviderRegistry,
                                ImageVariantGenerator generator) {
         this.fileObjectRepository = fileObjectRepository;
+        this.attachmentRefRepository = attachmentRefRepository;
         this.storageProviderRegistry = storageProviderRegistry;
         this.generator = generator;
+    }
+
+    /** 解析下载请求中的图片档位：缺省或 ORIGINAL 归一为空（原图），只接受 THUMB / PREVIEW。 */
+    public static String normalizeDownloadVariant(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return null;
+        }
+        String normalized = raw.trim().toUpperCase(Locale.ROOT);
+        if ("ORIGINAL".equals(normalized)) {
+            return null;
+        }
+        if (VARIANT_THUMB.equals(normalized) || VARIANT_PREVIEW.equals(normalized)) {
+            return normalized;
+        }
+        throw new BizException(400, "不支持的图片下载档位");
+    }
+
+    /** 下载要下发的对象：可能是原图、缩略图或预览图 */
+    public record DownloadObject(StorageObjectResource resource, String mimeType, long size) {}
+
+    /**
+     * 按票据上的图片档位解析下载对象。
+     * 档位为空、非图片、派生版本尚未生成或读取失败时一律回退原图；
+     * 历史上未处理过的图片会在这次请求中补生成。
+     */
+    public DownloadObject loadForDownload(Long attachmentRefId,
+                                          String storageProvider,
+                                          String bucketName,
+                                          String objectKey,
+                                          String mimeType,
+                                          String imageVariant) {
+        StorageProvider provider = storageProviderRegistry.require(storageProvider);
+        boolean image = mimeType != null && mimeType.trim().toLowerCase(Locale.ROOT).startsWith("image/");
+        if (imageVariant == null || !image) {
+            return loadOriginal(provider, bucketName, objectKey, mimeType);
+        }
+        Long fileObjectId = attachmentRefRepository.getAttachmentOrThrow(attachmentRefId).fileObjectId();
+        ImageVariantRow row = ensureVariants(fileObjectId);
+        String variantKey = row == null ? null : (VARIANT_THUMB.equals(imageVariant)
+            ? row.thumbObjectKey() : row.previewObjectKey());
+        if (!StringUtils.hasText(variantKey)) {
+            return loadOriginal(provider, bucketName, objectKey, mimeType);
+        }
+        try {
+            StorageObjectResource resource = provider.loadObject(bucketName, variantKey);
+            String variantMime = variantKey.endsWith(".png") ? MIME_PNG : MIME_JPEG;
+            return new DownloadObject(resource, variantMime, resource.size());
+        } catch (RuntimeException e) {
+            log.warn("图片档位读取失败，回退原图 attachmentRefId={} variant={}", attachmentRefId, imageVariant, e);
+            return loadOriginal(provider, bucketName, objectKey, mimeType);
+        }
+    }
+
+    private DownloadObject loadOriginal(StorageProvider provider,
+                                        String bucketName,
+                                        String objectKey,
+                                        String mimeType) {
+        StorageObjectResource resource = provider.loadObject(bucketName, objectKey);
+        return new DownloadObject(resource, mimeType, resource.size());
     }
 
     /** 上传完成后在后台生成；生成失败不影响已完成的发送 */

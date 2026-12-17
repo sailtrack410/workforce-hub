@@ -442,18 +442,20 @@ public class ImRepository {
                                      Long requesterId,
                                      String downloadUrl,
                                      String reason,
-                                     LocalDateTime expireAt) {
+                                     LocalDateTime expireAt,
+                                     String imageVariant) {
         jdbcTemplate.update("""
             INSERT INTO sys_download_ticket
                 (id, ticket_no, attachment_ref_id, requester_type, requester_id,
-                 download_type, download_url, reason, expire_at, status)
+                 download_type, image_variant, download_url, reason, expire_at, status)
             VALUES
-                (?, ?, ?, 'USER', ?, 'SINGLE', ?, ?, ?, 'ACTIVE')
+                (?, ?, ?, 'USER', ?, 'SINGLE', ?, ?, ?, ?, 'ACTIVE')
             """,
             ticketId,
             ticketNo,
             attachmentRefId,
             requesterId,
+            imageVariant,
             downloadUrl,
             reason,
             Timestamp.valueOf(expireAt)
@@ -463,7 +465,7 @@ public class ImRepository {
     public Optional<ImDownloadTicketRow> findDownloadTicket(String ticketNo) {
         return jdbcTemplate.query("""
             SELECT id, ticket_no, attachment_ref_id, requester_type, requester_id,
-                   expire_at, status
+                   image_variant, expire_at, status
             FROM sys_download_ticket
             WHERE ticket_no = ? AND is_deleted = 0
             LIMIT 1
@@ -474,6 +476,7 @@ public class ImRepository {
                 rs.getLong("attachment_ref_id"),
                 rs.getString("requester_type"),
                 rs.getLong("requester_id"),
+                rs.getString("image_variant"),
                 rs.getTimestamp("expire_at").toLocalDateTime(),
                 rs.getString("status")
             ),
@@ -746,6 +749,7 @@ public class ImRepository {
         Long attachmentRefId,
         String requesterType,
         Long requesterId,
+        String imageVariant,
         LocalDateTime expireAt,
         String status
     ) {

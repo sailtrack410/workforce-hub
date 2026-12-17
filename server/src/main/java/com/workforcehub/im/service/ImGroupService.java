@@ -4,6 +4,7 @@ import com.workforcehub.common.util.IdGenerator;
 import com.workforcehub.common.exception.BizException;
 import com.workforcehub.common.util.CurrentUserHolder;
 import com.workforcehub.file.dto.CreateDownloadTicketRequest;
+import com.workforcehub.file.image.ImageVariantService;
 import com.workforcehub.file.dto.DownloadFileResult;
 import com.workforcehub.file.dto.DownloadTicketResponse;
 import com.workforcehub.file.dto.FileTrashRequest;
@@ -58,6 +59,7 @@ public class ImGroupService {
     private final DownloadTicketExecutionService downloadTicketExecutionService;
     private final StorageProviderRegistry storageProviderRegistry;
     private final ImService imService;
+    private final ImageVariantService imageVariantService;
 
     public ImGroupService(ImRepository imRepository,
                           ImGroupRepository imGroupRepository,
@@ -65,6 +67,7 @@ public class ImGroupService {
                           AttachmentRefRepository attachmentRefRepository,
                           DownloadTicketExecutionService downloadTicketExecutionService,
                           StorageProviderRegistry storageProviderRegistry,
+                          ImageVariantService imageVariantService,
                           @Lazy ImService imService) {
         this.imRepository = imRepository;
         this.imGroupRepository = imGroupRepository;
@@ -72,6 +75,7 @@ public class ImGroupService {
         this.attachmentRefRepository = attachmentRefRepository;
         this.downloadTicketExecutionService = downloadTicketExecutionService;
         this.storageProviderRegistry = storageProviderRegistry;
+        this.imageVariantService = imageVariantService;
         this.imService = imService;
     }
 
@@ -143,6 +147,7 @@ public class ImGroupService {
         String ticketNo = "IMDL" + ticketId;
         LocalDateTime expireAt = LocalDateTime.now().plusMinutes(10);
         String downloadUrl = "/api/employee/im/attachments/download/" + ticketNo;
+        String imageVariant = ImageVariantService.normalizeDownloadVariant(request.getImageVariant());
         imRepository.insertDownloadTicket(
             ticketId,
             ticketNo,
@@ -150,7 +155,8 @@ public class ImGroupService {
             userId,
             downloadUrl,
             blankToNull(request.getReason()),
-            expireAt
+            expireAt,
+            imageVariant
         );
         imRepository.insertAudit(
             "USER",
@@ -225,9 +231,14 @@ public class ImGroupService {
         Long conversationId = groupFileConversationId(attachment);
         ensureCanAccessActiveGroup(conversationId, userId);
         ensureDownloadableGroupFile(attachment);
+        ImageVariantService.DownloadObject object = imageVariantService.loadForDownload(
+            ticket.attachmentRefId(),
+            attachment.storageProvider(),
+            attachment.bucketName(),
+            attachment.objectKey(),
+            attachment.mimeType(),
+            ticket.imageVariant());
         downloadTicketExecutionService.claimActiveTicket(ticket.id());
-        StorageObjectResource resource = storageProviderRegistry.require(attachment.storageProvider())
-            .loadObject(attachment.bucketName(), attachment.objectKey());
         imRepository.insertAudit(
             "USER",
             userId,
@@ -238,10 +249,10 @@ public class ImGroupService {
             "{\"conversationId\":%s,\"attachmentRefId\":%s}".formatted(conversationId, ticket.attachmentRefId())
         );
         return new DownloadFileResult(
-            resource.resource(),
+            object.resource().resource(),
             attachment.displayName(),
-            attachment.mimeType(),
-            resource.size()
+            object.mimeType(),
+            object.size()
         );
     }
 
