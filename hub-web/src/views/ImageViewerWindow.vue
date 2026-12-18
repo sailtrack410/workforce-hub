@@ -10,6 +10,7 @@ import {
   Loader2, Maximize, RotateCcw, RotateCw, Scan, X, ZoomIn, ZoomOut,
 } from 'lucide-vue-next';
 import { fetchImImageUrl, requestImAttachmentUrl, type ImImageRef } from '@/services/imImage';
+import { useImageViewerPreview } from '@/composables/useImageViewerPreview';
 import {
   clampPan, clampZoom, fitScale, formatFileSize, orientedSize, zoomPanAt,
   type ImageViewerItem, type Point,
@@ -36,7 +37,7 @@ function refFor(item: ImageViewerItem): ImImageRef {
 
 /* ---------- 图片加载：缩略图先显示，预览图到位后替换，原图只在点击后加载 ---------- */
 const thumbUrl = ref('');
-const previewUrl = ref('');
+const { previewUrl, previewFailed, loadPreview, resetPreview, rejectPreview } = useImageViewerPreview();
 const originalUrl = ref('');
 const loadError = ref('');
 const originalLoading = ref(false);
@@ -45,6 +46,7 @@ const saving = ref(false);
 const displayUrl = computed(() => originalUrl.value || previewUrl.value);
 const displayImage = ref<HTMLImageElement | null>(null);
 const loadedUrl = ref('');
+const imageReady = computed(() => Boolean(displayUrl.value) && loadedUrl.value === displayUrl.value);
 const canShowOriginal = computed(() => Boolean(current.value) && !originalUrl.value);
 const originalLabel = computed(() => {
   if (originalLoading.value) return '正在加载原图…';
@@ -183,7 +185,7 @@ function onImageError(event: Event) {
   if (displayImage.value !== event.target || !displayUrl.value) return;
   loadedUrl.value = '';
   if (originalUrl.value) { originalUrl.value = ''; originalFailed.value = true; }
-  else { previewUrl.value = ''; }
+  else { rejectPreview(); }
   if (!thumbUrl.value) loadError.value = '图片显示失败';
 }
 
@@ -199,7 +201,7 @@ function startImageLoad() {
   const token = ++loadToken;
   loadedUrl.value = '';
   thumbUrl.value = '';
-  previewUrl.value = '';
+  resetPreview();
   originalUrl.value = '';
   loadError.value = '';
   originalFailed.value = false;
@@ -214,14 +216,7 @@ function startImageLoad() {
     loadError.value = '';
   }).catch(() => undefined);
   // 预览图：加载完成后原地替换缩略图
-  void fetchImImageUrl(ref, 'PREVIEW').then((url) => {
-    if (token !== loadToken) return;
-    loadError.value = '';
-    previewUrl.value = url;
-  }).catch((error) => {
-    if (token !== loadToken) return;
-    if (!thumbUrl.value) loadError.value = error instanceof Error ? error.message : '图片加载失败';
-  });
+  void loadPreview(ref);
   prefetchThumb(images.value[index.value - 1]);
   prefetchThumb(images.value[index.value + 1]);
 }
@@ -348,6 +343,7 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
   loadToken++;
+  resetPreview();
   window.removeEventListener('keydown', onKeydown);
   resizeObserver?.disconnect();
   if (toastTimer) window.clearTimeout(toastTimer);
@@ -383,22 +379,26 @@ onBeforeUnmount(() => {
       @pointerup="onPanEnd"
       @pointercancel="onPanEnd"
     >
-      <div v-if="displayUrl" class="iv-canvas" :style="canvasStyle">
+      <div v-if="displayUrl" class="iv-canvas" :class="{ loading: !imageReady }" :style="canvasStyle">
         <img
           ref="displayImage" :key="displayUrl" :src="displayUrl" :alt="fileName" :style="imageStyle"
           draggable="false" @load="onImageLoad" @error="onImageError"
         />
       </div>
-      <div v-else-if="thumbUrl" class="iv-thumb-wrap">
+      <div v-if="thumbUrl && !imageReady" class="iv-thumb-wrap">
         <img class="iv-thumb" :src="thumbUrl" :alt="fileName" draggable="false" @error="thumbUrl = ''; if (!displayUrl) loadError = '图片显示失败'" />
       </div>
-      <div v-else-if="loadError" class="iv-state">
+      <div v-else-if="!imageReady && loadError && !previewFailed" class="iv-state">
         <span>{{ loadError }}</span>
         <button type="button" @click="startImageLoad">重试</button>
       </div>
-      <div v-else class="iv-state">
+      <div v-else-if="!imageReady && !previewFailed" class="iv-state">
         <Loader2 class="iv-spin" :size="22" :stroke-width="2" />
         <span>加载中…</span>
+      </div>
+      <div v-if="previewFailed && !imageReady" class="iv-state iv-preview-error" :class="{ 'over-thumb': thumbUrl }">
+        <span role="status">预览暂不可用</span>
+        <button type="button" @click="loadPreview(imageRef, true)">重试预览</button>
       </div>
     </div>
 
@@ -547,6 +547,7 @@ onBeforeUnmount(() => {
   transform-origin: 0 0;
   will-change: transform;
 }
+.iv-canvas.loading { visibility: hidden; }
 .iv-canvas img {
   display: block;
   max-width: none;
@@ -581,6 +582,18 @@ onBeforeUnmount(() => {
   color: var(--hw-viewer-muted);
   font-size: 13px;
 }
+.iv-preview-error.over-thumb {
+  inset: auto 0 112px;
+  flex-direction: row;
+  pointer-events: none;
+}
+.iv-preview-error.over-thumb span {
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: var(--hw-viewer-bg);
+  color: var(--hw-viewer-fg);
+}
+.iv-preview-error button { pointer-events: auto; }
 .iv-state button {
   padding: 6px 14px;
   border: 0;
