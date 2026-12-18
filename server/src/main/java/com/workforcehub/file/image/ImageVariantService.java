@@ -11,6 +11,7 @@ import com.workforcehub.file.storage.StorageProviderRegistry;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.core.io.ByteArrayResource;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -139,10 +140,28 @@ public class ImageVariantService {
         Long originalSize = row == null ? attachment.fileSize() : row.fileSize();
         long fallbackLimit = VARIANT_THUMB.equals(imageVariant) ? properties.getSkipBelowBytes()
             : ("image/gif".equalsIgnoreCase(mimeType) ? properties.getAnimatedMaxBytes() : properties.getPreviewMinBytes());
-        if (originalSize != null && originalSize <= fallbackLimit) {
-            return loadOriginal(provider, bucketName, objectKey, mimeType);
+        if (originalSize != null && originalSize > 0 && originalSize <= fallbackLimit) {
+            DownloadObject fallback = loadBoundedFallback(provider, bucketName, objectKey, mimeType, fallbackLimit);
+            if (fallback != null) return fallback;
         }
         throw new BizException(404, "图片派生版本不可用，可稍后重试或查看原图");
+    }
+
+    private DownloadObject loadBoundedFallback(StorageProvider provider, String bucketName, String objectKey,
+                                               String mimeType, long fallbackLimit) {
+        StorageObjectResource stored = provider.loadObject(bucketName, objectKey);
+        try (InputStream stream = stored.resource().getInputStream()) {
+            Long length = stored.size();
+            if (length == null || length <= 0 || length > fallbackLimit || length >= Integer.MAX_VALUE - 8L) {
+                return null;
+            }
+            // 对象存储的长度与读取期间的实际内容也可能不同；最多多读一个字节确认。
+            byte[] bytes = stream.readNBytes(length.intValue() + 1);
+            if (bytes.length != length) return null;
+            return new DownloadObject(new StorageObjectResource(new ByteArrayResource(bytes), length), mimeType, length);
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private DownloadObject loadOriginal(StorageProvider provider,

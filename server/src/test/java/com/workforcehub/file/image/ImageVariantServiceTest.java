@@ -286,6 +286,41 @@ class ImageVariantServiceTest {
     }
 
     @Test
+    void thumbnailFallbackRejectsOversizedOrUnknownObjectDespiteSmallHistoricMetadata() throws IOException {
+        stubAttachment();
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(smallRow("SKIPPED", null));
+        InputStream oversized = org.mockito.Mockito.mock(InputStream.class);
+        InputStream unknown = org.mockito.Mockito.mock(InputStream.class);
+        when(storageProvider.loadObject("local", "2026/12/a.png"))
+            .thenReturn(new StorageObjectResource(new InputStreamResource(oversized), 90_000L),
+                        new StorageObjectResource(new InputStreamResource(unknown), null));
+
+        assertVariantUnavailable();
+        assertVariantUnavailable();
+
+        verify(oversized).close();
+        verify(unknown).close();
+        verify(oversized, never()).readNBytes(org.mockito.ArgumentMatchers.anyInt());
+        verify(unknown, never()).readNBytes(org.mockito.ArgumentMatchers.anyInt());
+    }
+
+    @Test
+    void thumbnailFallbackDoesNotStreamMoreBytesThanObjectMetadataClaims() throws IOException {
+        stubAttachment();
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(smallRow("SKIPPED", null));
+        InputStream source = org.mockito.Mockito.mock(InputStream.class);
+        when(source.readNBytes(4)).thenReturn(new byte[4]);
+        when(storageProvider.loadObject("local", "2026/12/a.png"))
+            .thenReturn(new StorageObjectResource(new InputStreamResource(source), 3L));
+
+        assertVariantUnavailable();
+
+        verify(source).readNBytes(4);
+        verify(source).close();
+        verify(source, never()).readAllBytes();
+    }
+
+    @Test
     void explicitlyMissingReadyVariantIsRepairedOnlyOnceAndOutsideRequest() throws Exception {
         stubAttachment();
         ImageVariantRow ready = readyRow();
