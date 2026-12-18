@@ -15,16 +15,22 @@ import org.springframework.util.StringUtils;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.LocalDateTime;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 图片派生版本服务：为图片类型的文件对象生成缩略图与预览图，并写入与原图相同的存储位置。
  * <p>
  * 生成过程不放进数据库事务：读写对象存储耗时不确定，事务只由单条 UPDATE 构成。
- * 所有失败都只记录状态，不向调用方抛出，由调用方回退到原图。
+ * 生成失败只记录状态；下载失败时，仅在原图体积适合当前档位时回退。
  */
 @Service
 public class ImageVariantService {
@@ -50,7 +56,9 @@ public class ImageVariantService {
 
     // 解码图片比较占用内存，同一时刻只处理一张，适配小规格服务器
     private final ReentrantLock lock = new ReentrantLock();
-    private final ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
+    private final Set<Long> pending = ConcurrentHashMap.newKeySet();
+    private final ExecutorService executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
+        new ArrayBlockingQueue<>(128), runnable -> {
         Thread thread = new Thread(runnable, "image-variant-generator");
         thread.setDaemon(true);
         return thread;
@@ -88,8 +96,8 @@ public class ImageVariantService {
 
     /**
      * 按票据上的图片档位解析下载对象。
-     * 档位为空、非图片、派生版本尚未生成或读取失败时一律回退原图；
-     * 历史上未处理过的图片会在这次请求中补生成。
+     * 档位为空或非图片时返回原图；派生版本未就绪或读取失败时，仅回退到足够小的原图。
+     * 历史上未处理过的图片只排队，不在下载事务内补生成。
      */
     public DownloadObject loadForDownload(Long attachmentRefId,
                                           String storageProvider,
@@ -102,21 +110,30 @@ public class ImageVariantService {
         if (imageVariant == null || !image) {
             return loadOriginal(provider, bucketName, objectKey, mimeType);
         }
-        Long fileObjectId = attachmentRefRepository.getAttachmentOrThrow(attachmentRefId).fileObjectId();
-        ImageVariantRow row = ensureVariants(fileObjectId);
+        var attachment = attachmentRefRepository.getAttachmentOrThrow(attachmentRefId);
+        Long fileObjectId = attachment.fileObjectId();
+        ImageVariantRow row = fileObjectRepository.findImageVariantById(fileObjectId);
+        if (row != null && needsGeneration(row)) {
+            generateAsync(fileObjectId);
+        }
         String variantKey = row == null ? null : (VARIANT_THUMB.equals(imageVariant)
             ? row.thumbObjectKey() : row.previewObjectKey());
-        if (!StringUtils.hasText(variantKey)) {
+        if (StringUtils.hasText(variantKey)) {
+            try {
+                StorageObjectResource resource = provider.loadObject(bucketName, variantKey);
+                String variantMime = variantKey.endsWith(".png") ? MIME_PNG : MIME_JPEG;
+                return new DownloadObject(resource, variantMime, resource.size());
+            } catch (RuntimeException e) {
+                log.warn("图片档位读取失败 attachmentRefId={} variant={}", attachmentRefId, imageVariant, e);
+            }
+        }
+        Long originalSize = row == null ? attachment.fileSize() : row.fileSize();
+        long fallbackLimit = VARIANT_THUMB.equals(imageVariant) ? properties.getSkipBelowBytes()
+            : ("image/gif".equalsIgnoreCase(mimeType) ? properties.getAnimatedMaxBytes() : properties.getPreviewMinBytes());
+        if (originalSize != null && originalSize <= fallbackLimit) {
             return loadOriginal(provider, bucketName, objectKey, mimeType);
         }
-        try {
-            StorageObjectResource resource = provider.loadObject(bucketName, variantKey);
-            String variantMime = variantKey.endsWith(".png") ? MIME_PNG : MIME_JPEG;
-            return new DownloadObject(resource, variantMime, resource.size());
-        } catch (RuntimeException e) {
-            log.warn("图片档位读取失败，回退原图 attachmentRefId={} variant={}", attachmentRefId, imageVariant, e);
-            return loadOriginal(provider, bucketName, objectKey, mimeType);
-        }
+        throw new BizException(404, "图片派生版本不可用，可稍后重试或查看原图");
     }
 
     private DownloadObject loadOriginal(StorageProvider provider,
@@ -129,12 +146,28 @@ public class ImageVariantService {
 
     /** 上传完成后在后台生成；生成失败不影响已完成的发送 */
     public void generateAsync(Long fileObjectId) {
-        executor.execute(() -> ensureVariants(fileObjectId));
+        if (!pending.add(fileObjectId)) {
+            return;
+        }
+        try {
+            executor.execute(() -> {
+                try {
+                    ensureVariants(fileObjectId);
+                } catch (RuntimeException e) {
+                    log.warn("图片派生后台查询失败 fileObjectId={}", fileObjectId, e);
+                } finally {
+                    pending.remove(fileObjectId);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            // 满队列时由后续访问补排，不能把生成退回下载线程。
+            pending.remove(fileObjectId);
+        }
     }
 
     /**
      * 确保派生版本已就绪并返回最新状态。
-     * 未处理过或上次失败的文件会在此尝试生成；已跳过或已就绪的直接返回。
+     * 未处理过或失败冷却结束的文件会在此尝试生成；已跳过或已就绪的直接返回。
      */
     public ImageVariantRow ensureVariants(Long fileObjectId) {
         ImageVariantRow row = fileObjectRepository.findImageVariantById(fileObjectId);
@@ -171,6 +204,10 @@ public class ImageVariantService {
     private boolean needsGeneration(ImageVariantRow row) {
         if (row.imageVariantStatus() != null
             && !STATUS_FAILED.equals(row.imageVariantStatus())) {
+            return false;
+        }
+        if (STATUS_FAILED.equals(row.imageVariantStatus()) && row.updatedAt() != null
+            && row.updatedAt().plusSeconds(30).isAfter(LocalDateTime.now())) {
             return false;
         }
         String mimeType = row.mimeType();

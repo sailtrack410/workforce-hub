@@ -8,6 +8,7 @@ import com.workforcehub.file.repository.ImageVariantRow;
 import com.workforcehub.file.storage.StorageObjectResource;
 import com.workforcehub.file.storage.StorageProvider;
 import com.workforcehub.file.storage.StorageProviderRegistry;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -26,7 +27,10 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.IOException;
+import java.time.LocalDateTime;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -63,6 +67,9 @@ class ImageVariantServiceTest {
             new ImageVariantGenerator(properties), properties);
         when(storageProviderRegistry.require("LOCAL")).thenReturn(storageProvider);
     }
+
+    @AfterEach
+    void stopExecutor() { service.shutdown(); }
 
     @Test
     void generatesThumbnailAndPreviewBesideOriginal() throws IOException {
@@ -101,7 +108,7 @@ class ImageVariantServiceTest {
     void readsAtMostOneByteOverLimitWhenStorageSizeIsUnreliable() throws IOException {
         properties.setMaxSourceBytes(8);
         ImageVariantRow pending = new ImageVariantRow(FILE_OBJECT_ID, "LOCAL", "local", "2026/12/a.png",
-            5L, "image/png", null, null, null, null);
+            5L, "image/png", null, null, null, null, null);
         stubRow(pending, rowWithStatus("SKIPPED"));
         InputStream source = org.mockito.Mockito.mock(InputStream.class);
         when(source.readNBytes(9)).thenReturn(new byte[9]);
@@ -222,7 +229,7 @@ class ImageVariantServiceTest {
         byte[] preview = {9, 8, 7, 6, 5};
         stubAttachment();
         ImageVariantRow row = new ImageVariantRow(FILE_OBJECT_ID, "LOCAL", "local", "2026/12/a.png", 1_500_000L,
-            "image/png", "READY", "2026/12/a.png.thumb.png", "2026/12/a.png.preview.png", 200L);
+            "image/png", "READY", "2026/12/a.png.thumb.png", "2026/12/a.png.preview.png", 200L, null);
         when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(row);
         when(storageProvider.loadObject("local", "2026/12/a.png.preview.png"))
             .thenReturn(new StorageObjectResource(new ByteArrayResource(preview), 5L));
@@ -249,7 +256,7 @@ class ImageVariantServiceTest {
     @Test
     void skippedVariantFallsBackToOriginal() {
         stubAttachment();
-        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(rowWithStatus("SKIPPED"));
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(smallRow("SKIPPED", null));
         when(storageProvider.loadObject("local", "2026/12/a.png"))
             .thenReturn(new StorageObjectResource(new ByteArrayResource(new byte[] {1, 2}), 2L));
 
@@ -263,7 +270,7 @@ class ImageVariantServiceTest {
     @Test
     void failedVariantLoadFallsBackToOriginal() {
         stubAttachment();
-        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(readyRow());
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(smallRow("READY", "2026/12/a.png.thumb.jpg"));
         when(storageProvider.loadObject("local", "2026/12/a.png.thumb.jpg"))
             .thenThrow(new BizException(404, "文件对象不存在"));
         when(storageProvider.loadObject("local", "2026/12/a.png"))
@@ -276,6 +283,51 @@ class ImageVariantServiceTest {
         assertEquals("image/png", object.mimeType());
     }
 
+    @Test
+    void historicLargeImageDoesNotBlockDownloadOrFallbackToOriginal() throws Exception {
+        stubAttachment();
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(pendingRow("image/png"));
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(storageProvider.loadObject("local", "2026/12/a.png")).thenAnswer(call -> {
+            started.countDown();
+            assertTrue(release.await(3, TimeUnit.SECONDS));
+            return new StorageObjectResource(new ByteArrayResource(new byte[] {1}), 1L);
+        });
+
+        try {
+            assertVariantUnavailable();
+            assertTrue(started.await(2, TimeUnit.SECONDS));
+            for (int i = 0; i < 4; i++) assertVariantUnavailable();
+        } finally {
+            release.countDown();
+        }
+        verify(storageProvider, org.mockito.Mockito.after(200).times(1)).loadObject("local", "2026/12/a.png");
+    }
+
+    @Test
+    void failedImageIsNotRetriedDuringCooldown() {
+        stubAttachment();
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(
+            new ImageVariantRow(FILE_OBJECT_ID, "LOCAL", "local", "2026/12/a.png", 1_500_000L,
+                "image/png", "FAILED", null, null, null, LocalDateTime.now()));
+
+        assertVariantUnavailable();
+
+        verify(storageProvider, org.mockito.Mockito.after(100).never()).loadObject(any(), any());
+    }
+
+    private void assertVariantUnavailable() {
+        BizException error = org.junit.jupiter.api.Assertions.assertThrows(BizException.class, () ->
+            service.loadForDownload(88L, "LOCAL", "local", "2026/12/a.png", "image/png", "THUMB"));
+        assertEquals(404, error.getHttpStatus().value());
+    }
+
+    private static ImageVariantRow smallRow(String status, String thumb) {
+        return new ImageVariantRow(FILE_OBJECT_ID, "LOCAL", "local", "2026/12/a.png", 3L,
+            "image/png", status, thumb, null, null, null);
+    }
+
     private void stubAttachment() {
         when(attachmentRefRepository.getAttachmentOrThrow(88L)).thenReturn(new AttachmentRow(
             88L, FILE_OBJECT_ID, "PERSONAL_FILE", null, "a.png", "USER", 1L,
@@ -284,7 +336,7 @@ class ImageVariantServiceTest {
 
     private static ImageVariantRow readyRow() {
         return new ImageVariantRow(FILE_OBJECT_ID, "LOCAL", "local", "2026/12/a.png", 1_500_000L,
-            "image/png", "READY", "2026/12/a.png.thumb.jpg", "2026/12/a.png.preview.jpg", 180_000L);
+            "image/png", "READY", "2026/12/a.png.thumb.jpg", "2026/12/a.png.preview.jpg", 180_000L, null);
     }
 
     private void stubRow(ImageVariantRow first, ImageVariantRow afterUpdate) {
@@ -294,12 +346,12 @@ class ImageVariantServiceTest {
 
     private static ImageVariantRow pendingRow(String mimeType) {
         return new ImageVariantRow(FILE_OBJECT_ID, "LOCAL", "local", "2026/12/a.png", 1_500_000L, mimeType,
-            null, null, null, null);
+            null, null, null, null, null);
     }
 
     private static ImageVariantRow rowWithStatus(String status) {
         return new ImageVariantRow(FILE_OBJECT_ID, "LOCAL", "local", "2026/12/a.png", 1_500_000L, "image/png",
-            status, null, null, null);
+            status, null, null, null, null);
     }
 
     private static byte[] png(int width, int height) throws IOException {
