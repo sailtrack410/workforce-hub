@@ -6,11 +6,19 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 
-async function runtime() {
+async function runtime({ fakeTimers = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workforce-runtime-'));
   const handlers = new Map(), shown = [], downloads = [];
   let now = Date.now();
   class RuntimeDate extends Date { static now() { return now; } }
+  const pendingTimers = new Map();
+  const setRuntimeTimeout = fakeTimers ? (callback, delay, ...args) => {
+    const id = {};
+    pendingTimers.set(id, { callback, due: now + delay, args });
+    return id;
+  } : setTimeout;
+  const clearRuntimeTimeout = fakeTimers ? (id) => pendingTimers.delete(id) : clearTimeout;
+  const powerMonitor = new EventEmitter();
   const app = new EventEmitter();
   Object.assign(app, {
     isPackaged: false,
@@ -48,7 +56,7 @@ async function runtime() {
     return new Response(new Uint8Array([137, 80, 78, 71]), { status: 200, headers: { 'content-type': 'image/png', 'content-length': '4' } });
   };
   session.cookies = { get: async () => [], remove: async () => {} };
-  const electron = { app, BrowserWindow, Notification, session: { defaultSession: session }, ipcMain: { handle: (key, callback) => handlers.set(key, callback), on() {} },
+  const electron = { app, BrowserWindow, Notification, powerMonitor, session: { defaultSession: session }, ipcMain: { handle: (key, callback) => handlers.set(key, callback), on() {} },
     screen: { getAllDisplays: () => [{ workArea: { x: 0, y: 0, width: 1440, height: 900 } }], getDisplayMatching: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }) },
     dialog: {
       showOpenDialog: async () => ({ canceled: false, filePaths: [dir] }),
@@ -57,13 +65,21 @@ async function runtime() {
     }, shell: {},
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8'), {
-    __dirname, process: { platform: 'darwin', env: {} }, console, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams, Buffer, AbortController, Date: RuntimeDate,
+    __dirname, process: { platform: 'darwin', env: {} }, console, setTimeout: setRuntimeTimeout, clearTimeout: clearRuntimeTimeout, setInterval, clearInterval, URL, URLSearchParams, Buffer, AbortController, Date: RuntimeDate,
     require: (name) => name === 'electron' ? electron : name === './message-store.cjs' ? { MessageStore: class { close() {} } } : require(name),
   });
   await app.ready;
   const win = BrowserWindow.instances[0];
   return { dir, win, windows: BrowserWindow.instances, shown, downloads, session, setUser: (value) => { user = value; }, setOffline: (value) => { offline = value; },
-    advanceBy: (milliseconds) => { now += milliseconds; },
+    resume: () => powerMonitor.emit('resume'),
+    advanceBy: (milliseconds, runTimers = false) => {
+      now += milliseconds;
+      if (!runTimers) return;
+      const due = [...pendingTimers].filter(([, timer]) => timer.due <= now);
+      for (const [id, timer] of due) {
+        if (pendingTimers.delete(id)) timer.callback(...timer.args);
+      }
+    },
     invoke: (key, ...values) => handlers.get(key)({ sender: win.webContents }, ...values),
     invokeAs: (sender, key, ...values) => handlers.get(key)({ sender }, ...values),
     cleanup: () => { app.emit('before-quit'); app.emit('will-quit'); fs.rmSync(dir, { recursive: true, force: true }); } };
@@ -302,5 +318,66 @@ test('后端不可用仅保留有效的离线查看，离线会话过期撤销�
     assert.throws(() => asViewer('image-viewer:initial'), /调用来源无效/);
     assert.throws(() => r.invoke('cache:get', context, '/api/employee/personal-todos'), /账号已切换/);
     await assert.rejects(() => r.invoke('image-viewer:open', payload), /账号已切换/);
+  } finally { r.cleanup(); }
+});
+
+
+const OFFLINE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const viewerFixture = { conversationId: '1', index: 0, images: [{ messageId: '2', attachmentRefId: '3', fileName: 'fixture.png' }] };
+
+for (const trigger of ['定时到期', '休眠恢复', 'IPC 兜底']) {
+  test(trigger + '在不重新绑定的情况下撤销离线查看和在途请求', { timeout: 3000 }, async () => {
+    const r = await runtime({ fakeTimers: true });
+    try {
+      await r.invoke('image-viewer:open', viewerFixture);
+      const viewer = r.windows[1];
+      const asViewer = (key, ...values) => r.invokeAs(viewer.webContents, key, ...values);
+      const context = await asViewer('cache:context');
+      const originalFetch = r.session.fetch;
+      let signal;
+      r.session.fetch = (url, opts) => {
+        if (!String(url).endsWith('/IMDL14')) return originalFetch(url, opts);
+        return new Promise((_resolve, reject) => {
+          signal = opts.signal;
+          signal.addEventListener('abort', () => reject(new Error('已取消')), { once: true });
+        });
+      };
+      const pending = asViewer('media:get', context, 'im:1:2:3:PREVIEW', '/api/employee/im/attachments/download/IMDL14');
+      r.setOffline(true);
+      assert.equal((await r.invoke('cache:bind-account')).offline, true);
+      r.advanceBy(OFFLINE_MAX_AGE_MS - 1, true);
+      assert.equal(viewer.destroyed, false);
+      assert.equal(signal.aborted, false);
+      assert.equal(await asViewer('cache:context'), context);
+      r.advanceBy(1, trigger === '定时到期');
+      if (trigger === '休眠恢复') r.resume();
+      if (trigger === 'IPC 兜底') assert.throws(() => asViewer('image-viewer:initial'), /调用来源无效/);
+
+      assert.equal(viewer.destroyed, true);
+      assert.equal(signal.aborted, true);
+      assert.equal(await pending, null);
+      assert.equal(await r.invoke('cache:context'), null);
+      assert.throws(() => r.invoke('cache:get', context, '/api/employee/personal-todos'), /账号已切换/);
+    } finally { r.cleanup(); }
+  });
+}
+
+test('重新在线核验后旧离线定时器不会清理账号或窗口', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('image-viewer:open', viewerFixture);
+    const viewer = r.windows[1];
+    const context = await r.invoke('cache:context');
+    r.setOffline(true);
+    assert.equal((await r.invoke('cache:bind-account')).offline, true);
+    r.advanceBy(OFFLINE_MAX_AGE_MS - 10, true);
+    r.setOffline(false);
+    assert.equal((await r.invoke('cache:bind-account')).offline, false);
+    r.advanceBy(1000, true);
+    r.resume();
+
+    assert.equal(viewer.destroyed, false);
+    assert.equal(await r.invoke('cache:context'), context);
+    assert.deepEqual(JSON.parse(JSON.stringify(await r.invokeAs(viewer.webContents, 'image-viewer:initial'))), viewerFixture);
   } finally { r.cleanup(); }
 });

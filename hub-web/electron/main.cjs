@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, dialog, Notification, screen, Tray, Menu, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, Notification, screen, Tray, Menu, nativeImage, powerMonitor } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { pipeline } = require('node:stream/promises');
@@ -48,7 +48,9 @@ let remindersOffline = false;
 const notifications = new Map();
 const notified = new Set();
 const downloadPaths = new Set();
-const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+let offlineDeadline;
+let offlineExpiryTimer;
 
 function closeImageViewer(destroy = true) {
   imageViewerRevision++;
@@ -69,8 +71,31 @@ function clearAccountResources() {
   notified.clear();
 }
 
+function clearOfflineExpiry() {
+  clearTimeout(offlineExpiryTimer);
+  offlineExpiryTimer = undefined;
+  offlineDeadline = undefined;
+}
+
+function expireOfflineBinding() {
+  if (offlineDeadline === undefined || Date.now() < offlineDeadline) return false;
+  clearAccountBinding();
+  return true;
+}
+
+function scheduleOfflineExpiry(deadline) {
+  clearOfflineExpiry();
+  offlineDeadline = deadline;
+  const timer = setTimeout(() => {
+    if (offlineExpiryTimer !== timer) return;
+    if (!expireOfflineBinding()) scheduleOfflineExpiry(deadline);
+  }, Math.max(1, deadline - Date.now()));
+  offlineExpiryTimer = timer;
+}
+
 function clearAccountBinding() {
   accountGeneration++;
+  clearOfflineExpiry();
   clearAccountResources();
   activeAccount = undefined;
   cacheContext = undefined;
@@ -96,6 +121,7 @@ async function bindCacheAccount() {
       if (generation !== accountGeneration) return null;
       const scope = createHash('sha256').update(`${backendOrigin}\n${user.tenantId ?? 'default'}\n${user.userId}`).digest('hex');
       if (activeAccount?.scope !== scope) { clearAccountResources(); cacheContext = randomUUID(); }
+      clearOfflineExpiry();
       activeAccount = { scope, user, verifiedAt: Date.now() };
       localStore.meta('account:' + backendOrigin, activeAccount);
       return { user, offline: false };
@@ -103,13 +129,14 @@ async function bindCacheAccount() {
       if (generation !== accountGeneration) return null;
       const saved = localStore.meta('account:' + backendOrigin);
       if (!saved || !Number.isFinite(saved.verifiedAt)
-        || Date.now() - saved.verifiedAt >= SESSION_MAX_AGE_SECONDS * 1000
+        || Date.now() >= saved.verifiedAt + SESSION_MAX_AGE_MS
         || (activeAccount && activeAccount.scope !== saved.scope)) {
         clearAccountBinding();
         return null;
       }
       if (activeAccount?.scope !== saved.scope) { clearAccountResources(); cacheContext = randomUUID(); }
       activeAccount = saved;
+      scheduleOfflineExpiry(saved.verifiedAt + SESSION_MAX_AGE_MS);
       return { user: saved.user, offline: true };
     }
   })();
@@ -117,6 +144,7 @@ async function bindCacheAccount() {
 }
 
 function requireCache(context) {
+  expireOfflineBinding();
   if (!context || cacheContext !== context || !activeAccount) throw new Error('本地账号已切换，请重新加载');
   return activeAccount.scope;
 }
@@ -126,6 +154,7 @@ function handle(channel, callback, options = {}) {
     const fromViewer = event.sender === imageViewerWindow?.webContents;
     const allowed = options.viewerOnly ? fromViewer : event.sender === mainWindow?.webContents || (options.viewer === true && fromViewer);
     if (!allowed || event.senderFrame && event.senderFrame !== event.sender.mainFrame) throw new Error('调用来源无效');
+    if (expireOfflineBinding() && fromViewer) throw new Error('调用来源无效');
     return callback(event, ...args);
   });
 }
@@ -416,6 +445,7 @@ app.whenReady().then(async () => {
     else { const error = await shell.openPath(target); if (error) throw new Error('文件打开失败'); }
   });
   localStore = new LocalStore(path.join(app.getPath('userData'), 'local.sqlite'));
+  powerMonitor.on('resume', expireOfflineBinding);
   if (localStore.recovered) diagnostics.write('warn', 'local-database-recovered', '原文件已隔离保留');
   process.on?.('uncaughtExceptionMonitor', (error) => diagnostics.write('error', 'uncaught-exception', error.name));
   app.on('render-process-gone', (_event, _contents, details) => diagnostics.write('error', 'renderer-gone', details.reason));
@@ -553,7 +583,7 @@ app.whenReady().then(async () => {
   };
   handle('desktop:notify', (_event, payload) => notifyDesktop(payload));
   function checkReminders() {
-    if (!remindersOffline || !activeAccount) return;
+    if (expireOfflineBinding() || !remindersOffline || !activeAccount) return;
     const key = 'reminders-delivered';
     const delivered = new Set(localStore.readDraft(activeAccount.scope, key) || []);
     const todos = localStore.get(activeAccount.scope, '/api/employee/personal-todos')?.value || [];
@@ -612,4 +642,9 @@ app.on('before-quit', () => {
   saveWindowState();
   for (const n of notifications.values()) n.close();
 });
-app.on('will-quit', () => { clearInterval(reminderTimer); appServer?.close(); localStore?.close(); store?.close(); });
+app.on('will-quit', () => {
+  clearInterval(reminderTimer);
+  clearOfflineExpiry();
+  powerMonitor.removeListener('resume', expireOfflineBinding);
+  appServer?.close(); localStore?.close(); store?.close();
+});
