@@ -69,6 +69,14 @@ function clearAccountResources() {
   notified.clear();
 }
 
+function clearAccountBinding() {
+  accountGeneration++;
+  clearAccountResources();
+  activeAccount = undefined;
+  cacheContext = undefined;
+  localStore.meta('account:' + backendOrigin, null);
+}
+
 async function bindCacheAccount() {
   if (binding) return binding;
   binding = (async () => {
@@ -78,8 +86,8 @@ async function bindCacheAccount() {
       const response = await require('electron').session.defaultSession.fetch(authOrigin + '/api/employee/auth/me', { credentials: 'include', headers: { 'X-Workforce-Client': 'desktop' } });
       if (generation !== accountGeneration) return null;
       if (response.status === 401 || response.status === 403) {
-        clearAccountResources();
-        activeAccount = undefined; cacheContext = undefined; localStore.meta('account:' + backendOrigin, null); return null;
+        clearAccountBinding();
+        return null;
       }
       if (!response.ok) throw new Error('服务不可用');
       const envelope = JSON.parse((await response.text()).replace(/("userId"\s*:\s*)(\d{16,})/g, '$1"$2"'));
@@ -94,7 +102,12 @@ async function bindCacheAccount() {
     } catch {
       if (generation !== accountGeneration) return null;
       const saved = localStore.meta('account:' + backendOrigin);
-      if (!saved || Date.now() - saved.verifiedAt > SESSION_MAX_AGE_SECONDS * 1000) return null;
+      if (!saved || !Number.isFinite(saved.verifiedAt)
+        || Date.now() - saved.verifiedAt >= SESSION_MAX_AGE_SECONDS * 1000
+        || (activeAccount && activeAccount.scope !== saved.scope)) {
+        clearAccountBinding();
+        return null;
+      }
       if (activeAccount?.scope !== saved.scope) { clearAccountResources(); cacheContext = randomUUID(); }
       activeAccount = saved;
       return { user: saved.user, offline: true };
@@ -455,9 +468,7 @@ app.whenReady().then(async () => {
   handle('cache:bind-account', () => bindCacheAccount());
   handle('cache:context', async () => { if (!activeAccount) await bindCacheAccount(); return cacheContext ?? null; }, { viewer: true });
   handle('cache:logout', async () => {
-    accountGeneration++;
-    clearAccountResources();
-    activeAccount = undefined; cacheContext = undefined; localStore.meta('account:' + backendOrigin, null);
+    clearAccountBinding();
     const cookies = require('electron').session.defaultSession.cookies;
     for (const cookie of await cookies.get({ name: 'SESSION' })) {
       await cookies.remove(`${cookie.secure ? 'https' : 'http'}://${cookie.domain.replace(/^\./, '')}${cookie.path}`, 'SESSION');

@@ -9,6 +9,8 @@ const { EventEmitter } = require('node:events');
 async function runtime() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workforce-runtime-'));
   const handlers = new Map(), shown = [], downloads = [];
+  let now = Date.now();
+  class RuntimeDate extends Date { static now() { return now; } }
   const app = new EventEmitter();
   Object.assign(app, {
     isPackaged: false,
@@ -55,12 +57,13 @@ async function runtime() {
     }, shell: {},
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8'), {
-    __dirname, process: { platform: 'darwin', env: {} }, console, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams, Buffer, AbortController,
+    __dirname, process: { platform: 'darwin', env: {} }, console, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams, Buffer, AbortController, Date: RuntimeDate,
     require: (name) => name === 'electron' ? electron : name === './message-store.cjs' ? { MessageStore: class { close() {} } } : require(name),
   });
   await app.ready;
   const win = BrowserWindow.instances[0];
   return { dir, win, windows: BrowserWindow.instances, shown, downloads, session, setUser: (value) => { user = value; }, setOffline: (value) => { offline = value; },
+    advanceBy: (milliseconds) => { now += milliseconds; },
     invoke: (key, ...values) => handlers.get(key)({ sender: win.webContents }, ...values),
     invokeAs: (sender, key, ...values) => handlers.get(key)({ sender }, ...values),
     cleanup: () => { app.emit('before-quit'); app.emit('will-quit'); fs.rmSync(dir, { recursive: true, force: true }); } };
@@ -253,5 +256,51 @@ test('账号重新绑定关闭旧看图窗口，并立即中止旧账号未完�
     await r.invoke('cache:bind-account');
     assert.equal(replacement.destroyed, false);
     assert.deepEqual(JSON.parse(JSON.stringify(await r.invokeAs(replacement.webContents, 'image-viewer:initial'))), second);
+  } finally { r.cleanup(); }
+});
+
+
+test('后端不可用仅保留有效的离线查看，离线会话过期撤销上下文并断开请求', { timeout: 3000 }, async () => {
+  const r = await runtime();
+  try {
+    const payload = { conversationId: '1', index: 0, images: [{ messageId: '2', attachmentRefId: '3', fileName: 'fixture.png' }] };
+    await r.invoke('image-viewer:open', payload);
+    const viewer = r.windows[1];
+    const asViewer = (key, ...values) => r.invokeAs(viewer.webContents, key, ...values);
+    const context = await asViewer('cache:context');
+    const originalFetch = r.session.fetch;
+    let requestStarted;
+    const started = new Promise((resolve) => { requestStarted = resolve; });
+    let signal;
+    r.session.fetch = (url, opts) => {
+      if (String(url).endsWith('/api/employee/auth/me')) return Promise.resolve(new Response(null, { status: 503 }));
+      if (String(url).endsWith('/IMDL13')) {
+        return new Promise((_resolve, reject) => {
+          signal = opts.signal;
+          signal.addEventListener('abort', () => reject(new Error('已取消')), { once: true });
+          requestStarted();
+        });
+      }
+      return originalFetch(url, opts);
+    };
+    const pending = asViewer('media:get', context, 'im:1:2:3:PREVIEW', '/api/employee/im/attachments/download/IMDL13');
+    await started;
+
+    const unexpired = await r.invoke('cache:bind-account');
+    assert.equal(unexpired.offline, true);
+    assert.equal(unexpired.user.userId, '1001');
+    assert.equal(viewer.destroyed, false);
+    assert.equal(signal.aborted, false);
+    assert.equal(await asViewer('cache:context'), context);
+    r.advanceBy(7 * 24 * 60 * 60 * 1000 + 1000);
+
+    assert.equal(await r.invoke('cache:bind-account'), null);
+    assert.equal(viewer.destroyed, true);
+    assert.equal(signal.aborted, true);
+    assert.equal(await pending, null);
+    assert.equal(await r.invoke('cache:context'), null);
+    assert.throws(() => asViewer('image-viewer:initial'), /调用来源无效/);
+    assert.throws(() => r.invoke('cache:get', context, '/api/employee/personal-todos'), /账号已切换/);
+    await assert.rejects(() => r.invoke('image-viewer:open', payload), /账号已切换/);
   } finally { r.cleanup(); }
 });
