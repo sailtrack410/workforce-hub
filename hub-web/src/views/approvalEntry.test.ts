@@ -34,3 +34,33 @@ it('旧草稿误存账户 ID 时恢复为有效假期类型，完整雪花 ID �
   const view = setup(ApprovalsView); view.leaveTypeId.value = '9007199254740993';
   await view.openCreate('LEAVE'); expect(view.leaveTypeId.value).toBe('9007199254740995');
 });
+it('请假提交中忽略重复操作，失败后保留表单并可重试', async () => {
+  const view = setup(ApprovalsView);
+  await view.openCreate('LEAVE');
+  view.leaveStart.value = '2026-11-26T09:00';
+  view.leaveEnd.value = '2026-11-26T18:00';
+  view.leaveDuration.value = 480;
+  view.leaveReason.value = '事由';
+  let fail!: (error: Error) => void;
+  const pending = new Promise<never>((_, reject) => { fail = reject; });
+  const submit = vi.mocked(workflowApi.submitLeaveRequest);
+  submit.mockReturnValueOnce(pending);
+
+  const first = view.submitCreate();
+  expect(view.submitting.value).toBe(true);
+  await view.submitCreate();
+  expect(submit).toHaveBeenCalledTimes(1);
+
+  fail(new Error('提交失败'));
+  await first;
+  expect(view.submitting.value).toBe(false);
+  expect(view.createOpen.value).toBe(true);
+  expect(draft.clear).not.toHaveBeenCalled();
+
+  submit.mockResolvedValueOnce({ requestId: '2', requestNo: 'LEAVE-2', status: 'IN_APPROVAL' });
+  await view.submitCreate();
+  expect(submit).toHaveBeenCalledTimes(2);
+  expect(submit.mock.calls[1]).toEqual(submit.mock.calls[0]);
+  expect(draft.clear).toHaveBeenCalledTimes(1);
+  expect(view.tab.value).toBe('mine');
+});
