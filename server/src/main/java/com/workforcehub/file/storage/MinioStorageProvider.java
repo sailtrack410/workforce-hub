@@ -9,6 +9,7 @@ import io.minio.PutObjectArgs;
 import io.minio.RemoveObjectArgs;
 import io.minio.StatObjectArgs;
 import io.minio.StatObjectResponse;
+import io.minio.errors.ErrorResponseException;
 import io.minio.http.Method;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.InputStreamResource;
@@ -113,8 +114,14 @@ public class MinioStorageProvider implements StorageProvider {
                 .object(objectKey)
                 .build());
             return new StorageObjectResource(new InputStreamResource(object), stat.size());
+        } catch (ErrorResponseException e) {
+            String code = e.errorResponse().code();
+            if ("NoSuchKey".equals(code) || "NoSuchObject".equals(code)) {
+                throw new StorageObjectMissingException();
+            }
+            throw new BizException(503, "文件服务暂不可用，请稍后重试");
         } catch (Exception e) {
-            throw new BizException(404, "文件对象不存在");
+            throw new BizException(503, "文件服务暂不可用，请稍后重试");
         }
     }
 

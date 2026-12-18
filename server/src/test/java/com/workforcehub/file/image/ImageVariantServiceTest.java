@@ -5,6 +5,7 @@ import com.workforcehub.file.repository.AttachmentRefRepository;
 import com.workforcehub.file.repository.AttachmentRow;
 import com.workforcehub.file.repository.FileObjectRepository;
 import com.workforcehub.file.repository.ImageVariantRow;
+import com.workforcehub.file.storage.StorageObjectMissingException;
 import com.workforcehub.file.storage.StorageObjectResource;
 import com.workforcehub.file.storage.StorageProvider;
 import com.workforcehub.file.storage.StorageProviderRegistry;
@@ -37,6 +38,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -281,6 +283,54 @@ class ImageVariantServiceTest {
 
         assertEquals(3L, object.size());
         assertEquals("image/png", object.mimeType());
+    }
+
+    @Test
+    void explicitlyMissingReadyVariantIsRepairedOnlyOnceAndOutsideRequest() throws Exception {
+        stubAttachment();
+        ImageVariantRow ready = readyRow();
+        var state = new java.util.concurrent.atomic.AtomicReference<>(ready);
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenAnswer(call -> state.get());
+        when(storageProvider.loadObject("local", ready.thumbObjectKey())).thenThrow(new StorageObjectMissingException());
+        CountDownLatch rebuilding = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(fileObjectRepository.markReadyVariantMissing(ready, true, ready.thumbObjectKey())).thenAnswer(call -> {
+            rebuilding.countDown();
+            assertTrue(release.await(3, TimeUnit.SECONDS));
+            state.set(new ImageVariantRow(ready.id(), ready.storageProvider(), ready.bucketName(), ready.objectKey(),
+                ready.fileSize(), ready.mimeType(), "FAILED", ready.thumbObjectKey(), ready.previewObjectKey(),
+                ready.previewFileSize(), LocalDateTime.now()));
+            return true;
+        });
+        byte[] source = png(3200, 2000);
+        when(storageProvider.loadObject("local", ready.objectKey()))
+            .thenReturn(new StorageObjectResource(new ByteArrayResource(source), (long) source.length));
+
+        try {
+            assertVariantUnavailable();
+            assertTrue(rebuilding.await(2, TimeUnit.SECONDS));
+            for (int i = 0; i < 3; i++) assertVariantUnavailable();
+            verify(storageProvider, never()).loadObject("local", ready.objectKey());
+        } finally {
+            release.countDown();
+        }
+        verify(fileObjectRepository, org.mockito.Mockito.timeout(3500)).saveImageVariants(
+            eq(FILE_OBJECT_ID), eq(3200), eq(2000), eq(ready.thumbObjectKey()), anyLong(),
+            eq(ready.previewObjectKey()), any());
+        verify(fileObjectRepository).markReadyVariantMissing(ready, true, ready.thumbObjectKey());
+    }
+
+    @Test
+    void temporaryStorageFailureDoesNotInvalidateReadyVariant() {
+        stubAttachment();
+        ImageVariantRow ready = readyRow();
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(ready);
+        when(storageProvider.loadObject("local", ready.thumbObjectKey())).thenThrow(new BizException(503, "暂不可用"));
+
+        assertVariantUnavailable();
+
+        verify(fileObjectRepository, org.mockito.Mockito.after(100).never()).markReadyVariantMissing(any(), eq(true), any());
+        verify(storageProvider, never()).loadObject("local", ready.objectKey());
     }
 
     @Test

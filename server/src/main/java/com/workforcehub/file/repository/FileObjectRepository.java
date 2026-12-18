@@ -109,6 +109,15 @@ public class FileObjectRepository {
         );
     }
 
+    public boolean markReadyVariantMissing(ImageVariantRow observed, boolean thumb, String key) {
+        String column = thumb ? "thumb_object_key" : "preview_object_key";
+        return jdbcTemplate.update("""
+            UPDATE sys_file_object SET image_variant_status = 'FAILED', updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND is_deleted = 0 AND image_variant_status = 'READY'
+              AND updated_at <=> ? AND %s = ?
+            """.formatted(column), observed.id(), observed.updatedAt(), key) == 1;
+    }
+
     public void saveImageVariants(Long fileObjectId,
                                   int imageWidth,
                                   int imageHeight,

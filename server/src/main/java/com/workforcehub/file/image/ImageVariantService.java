@@ -4,6 +4,7 @@ import com.workforcehub.common.exception.BizException;
 import com.workforcehub.file.repository.AttachmentRefRepository;
 import com.workforcehub.file.repository.FileObjectRepository;
 import com.workforcehub.file.repository.ImageVariantRow;
+import com.workforcehub.file.storage.StorageObjectMissingException;
 import com.workforcehub.file.storage.StorageObjectResource;
 import com.workforcehub.file.storage.StorageProvider;
 import com.workforcehub.file.storage.StorageProviderRegistry;
@@ -113,16 +114,24 @@ public class ImageVariantService {
         var attachment = attachmentRefRepository.getAttachmentOrThrow(attachmentRefId);
         Long fileObjectId = attachment.fileObjectId();
         ImageVariantRow row = fileObjectRepository.findImageVariantById(fileObjectId);
-        if (row != null && needsGeneration(row)) {
+        if (row != null && needsGeneration(row, false)) {
             generateAsync(fileObjectId);
         }
-        String variantKey = row == null ? null : (VARIANT_THUMB.equals(imageVariant)
-            ? row.thumbObjectKey() : row.previewObjectKey());
+        boolean thumb = VARIANT_THUMB.equals(imageVariant);
+        String variantKey = row == null ? null : (thumb ? row.thumbObjectKey() : row.previewObjectKey());
         if (StringUtils.hasText(variantKey)) {
             try {
                 StorageObjectResource resource = provider.loadObject(bucketName, variantKey);
                 String variantMime = variantKey.endsWith(".png") ? MIME_PNG : MIME_JPEG;
                 return new DownloadObject(resource, variantMime, resource.size());
+            } catch (StorageObjectMissingException e) {
+                if (ImageVariantGenerator.STATUS_READY.equals(row.imageVariantStatus())) {
+                    enqueue(fileObjectId, () -> {
+                        if (fileObjectRepository.markReadyVariantMissing(row, thumb, variantKey)) {
+                            ensureVariants(fileObjectId, true);
+                        }
+                    });
+                }
             } catch (RuntimeException e) {
                 log.warn("图片档位读取失败 attachmentRefId={} variant={}", attachmentRefId, imageVariant, e);
             }
@@ -146,13 +155,17 @@ public class ImageVariantService {
 
     /** 上传完成后在后台生成；生成失败不影响已完成的发送 */
     public void generateAsync(Long fileObjectId) {
+        enqueue(fileObjectId, () -> ensureVariants(fileObjectId));
+    }
+
+    private void enqueue(Long fileObjectId, Runnable generate) {
         if (!pending.add(fileObjectId)) {
             return;
         }
         try {
             executor.execute(() -> {
                 try {
-                    ensureVariants(fileObjectId);
+                    generate.run();
                 } catch (RuntimeException e) {
                     log.warn("图片派生后台查询失败 fileObjectId={}", fileObjectId, e);
                 } finally {
@@ -170,14 +183,18 @@ public class ImageVariantService {
      * 未处理过或失败冷却结束的文件会在此尝试生成；已跳过或已就绪的直接返回。
      */
     public ImageVariantRow ensureVariants(Long fileObjectId) {
+        return ensureVariants(fileObjectId, false);
+    }
+
+    private ImageVariantRow ensureVariants(Long fileObjectId, boolean ownsRepair) {
         ImageVariantRow row = fileObjectRepository.findImageVariantById(fileObjectId);
-        if (row == null || !needsGeneration(row)) {
+        if (row == null || !needsGeneration(row, ownsRepair)) {
             return row;
         }
         lock.lock();
         try {
             row = fileObjectRepository.findImageVariantById(fileObjectId);
-            if (row == null || !needsGeneration(row)) {
+            if (row == null || !needsGeneration(row, ownsRepair)) {
                 return row;
             }
             generate(row);
@@ -201,12 +218,12 @@ public class ImageVariantService {
         }
     }
 
-    private boolean needsGeneration(ImageVariantRow row) {
+    private boolean needsGeneration(ImageVariantRow row, boolean ownsRepair) {
         if (row.imageVariantStatus() != null
             && !STATUS_FAILED.equals(row.imageVariantStatus())) {
             return false;
         }
-        if (STATUS_FAILED.equals(row.imageVariantStatus()) && row.updatedAt() != null
+        if (!ownsRepair && STATUS_FAILED.equals(row.imageVariantStatus()) && row.updatedAt() != null
             && row.updatedAt().plusSeconds(30).isAfter(LocalDateTime.now())) {
             return false;
         }
