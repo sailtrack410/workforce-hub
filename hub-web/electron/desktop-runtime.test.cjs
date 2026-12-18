@@ -23,6 +23,7 @@ async function runtime() {
       this.webContents = new EventEmitter();
       Object.assign(this.webContents, { session: { webRequest: { onCompleted() {} } }, getURL: () => 'http://127.0.0.1:5174', setWindowOpenHandler() {}, downloadURL: (url) => downloads.push(url), send: (_event, route) => { this.route = route; } });
     }
+    destroy() { this.close(); }
     loadURL(url) { if (url) this.urls.push(url); } show() { this.hidden = false; } hide() { this.hidden = true; } focus() { this.focused = true; } restore() {}
     close() { if (this.destroyed) return; this.destroyed = true; this.emit('closed'); }
     isDestroyed() { return this.destroyed; } isMinimized() { return false; } isFocused() { return this.focused; }
@@ -208,5 +209,49 @@ test('图片查看独立窗口加载静态入口与初始清单，可左右切�
     assert.equal(viewer.destroyed, true);
     await r.invoke('image-viewer:open', payload);
     assert.equal(r.windows.length, 3);
+  } finally { r.cleanup(); }
+});
+
+
+test('账号重新绑定关闭旧看图窗口，并立即中止旧账号未完成的请求', async () => {
+  const r = await runtime();
+  try {
+    const first = { conversationId: '1', index: 0, images: [{ messageId: '2', attachmentRefId: '3', fileName: '旧账号.png' }] };
+    await r.invoke('image-viewer:open', first);
+    const old = r.windows[1];
+    const asOld = (key, ...values) => r.invokeAs(old.webContents, key, ...values);
+    const context = await asOld('cache:context');
+    const originalFetch = r.session.fetch;
+    const signals = [];
+    let startRequests;
+    const requestBarrier = new Promise((resolve) => { startRequests = resolve; });
+    r.session.fetch = (url, opts) => {
+      if (!String(url).includes('/attachments/download/IMDL')) return originalFetch(url, opts);
+      return new Promise((_resolve, reject) => {
+        signals.push(opts.signal);
+        opts.signal?.addEventListener('abort', () => reject(new Error('已取消')), { once: true });
+        if (signals.length === 2) startRequests();
+      });
+    };
+    const media = asOld('media:get', context, 'im:1:2:3:PREVIEW', '/api/employee/im/attachments/download/IMDL11');
+    const save = asOld('image-viewer:save-original', { fileName: '旧账号.png', url: '/api/employee/im/attachments/download/IMDL12' });
+    const settled = Promise.allSettled([media, save]);
+    await requestBarrier;
+    r.setUser({ userId: '1002', displayName: 'Fixture B' });
+    await r.invoke('cache:bind-account');
+
+    assert.equal(old.destroyed, true);
+    assert.ok(signals.every((signal) => signal.aborted));
+    assert.deepEqual((await settled).map((result) => result.status), ['fulfilled', 'rejected']);
+    assert.equal(await media, null);
+    assert.equal(fs.existsSync(path.join(r.dir, '旧账号.png')), false);
+    assert.throws(() => asOld('image-viewer:initial'), /调用来源无效/);
+    assert.notEqual(await r.invoke('cache:context'), context);
+    const second = { conversationId: '7', index: 0, images: [{ messageId: '8', attachmentRefId: '9', fileName: '新账号.png' }] };
+    await r.invoke('image-viewer:open', second);
+    const replacement = r.windows[2];
+    await r.invoke('cache:bind-account');
+    assert.equal(replacement.destroyed, false);
+    assert.deepEqual(JSON.parse(JSON.stringify(await r.invokeAs(replacement.webContents, 'image-viewer:initial'))), second);
   } finally { r.cleanup(); }
 });

@@ -31,8 +31,10 @@ async function startAppServer({ root, backend, onResponse = () => {} }) {
         incoming.on('end', () => { if (inspect) onResponse(request.url, incoming.statusCode, Buffer.concat(chunks).toString()); });
         incoming.pipe(response);
       });
+      response.once('close', () => { if (!response.writableEnded) remote.destroy(); });
       remote.setTimeout(15000, () => remote.destroy());
       remote.on('error', () => {
+        if (response.destroyed) return;
         if (!response.headersSent) response.writeHead(503, { 'Content-Type': 'application/json' });
         response.end(JSON.stringify({ code: 503, message: '服务暂不可用', data: null }));
       });

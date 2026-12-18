@@ -26,6 +26,7 @@ let mainWindow;
 let imageViewerWindow;
 let imageViewerData = null;
 let imageViewerRevision = 0;
+let imageViewerRequests;
 let preferences;
 let tray;
 let quitting = false;
@@ -49,6 +50,25 @@ const notified = new Set();
 const downloadPaths = new Set();
 const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
 
+function closeImageViewer(destroy = true) {
+  imageViewerRevision++;
+  const viewer = imageViewerWindow;
+  imageViewerWindow = undefined;
+  imageViewerData = null;
+  imageViewerRequests?.abort();
+  imageViewerRequests = undefined;
+  if (destroy && viewer && !viewer.isDestroyed()) viewer.destroy();
+}
+
+function clearAccountResources() {
+  closeImageViewer();
+  downloads?.cancelAll();
+  pendingDownloads.clear();
+  for (const notification of notifications.values()) notification.close();
+  notifications.clear();
+  notified.clear();
+}
+
 async function bindCacheAccount() {
   if (binding) return binding;
   binding = (async () => {
@@ -56,7 +76,9 @@ async function bindCacheAccount() {
     try {
       const authOrigin = appServer?.origin || (mainWindow ? new URL(mainWindow.webContents.getURL()).origin : backendOrigin);
       const response = await require('electron').session.defaultSession.fetch(authOrigin + '/api/employee/auth/me', { credentials: 'include', headers: { 'X-Workforce-Client': 'desktop' } });
+      if (generation !== accountGeneration) return null;
       if (response.status === 401 || response.status === 403) {
+        clearAccountResources();
         activeAccount = undefined; cacheContext = undefined; localStore.meta('account:' + backendOrigin, null); return null;
       }
       if (!response.ok) throw new Error('服务不可用');
@@ -65,7 +87,7 @@ async function bindCacheAccount() {
       if (envelope.code !== 0 || user?.userId == null) throw new Error('会话无效');
       if (generation !== accountGeneration) return null;
       const scope = createHash('sha256').update(`${backendOrigin}\n${user.tenantId ?? 'default'}\n${user.userId}`).digest('hex');
-      if (activeAccount?.scope !== scope) { downloads?.cancelAll(); pendingDownloads.clear(); cacheContext = randomUUID(); }
+      if (activeAccount?.scope !== scope) { clearAccountResources(); cacheContext = randomUUID(); }
       activeAccount = { scope, user, verifiedAt: Date.now() };
       localStore.meta('account:' + backendOrigin, activeAccount);
       return { user, offline: false };
@@ -73,7 +95,7 @@ async function bindCacheAccount() {
       if (generation !== accountGeneration) return null;
       const saved = localStore.meta('account:' + backendOrigin);
       if (!saved || Date.now() - saved.verifiedAt > SESSION_MAX_AGE_SECONDS * 1000) return null;
-      if (activeAccount?.scope !== saved.scope) { downloads?.cancelAll(); pendingDownloads.clear(); cacheContext = randomUUID(); }
+      if (activeAccount?.scope !== saved.scope) { clearAccountResources(); cacheContext = randomUUID(); }
       activeAccount = saved;
       return { user: saved.user, offline: true };
     }
@@ -214,7 +236,10 @@ function normalizeImageViewerPayload(payload) {
 }
 
 async function openImageViewer(payload) {
-  imageViewerData = normalizeImageViewerPayload(payload);
+  const normalized = normalizeImageViewerPayload(payload);
+  if (!activeAccount) await bindCacheAccount();
+  requireCache(cacheContext);
+  imageViewerData = normalized;
   const revision = ++imageViewerRevision;
   const url = new URL('/image-viewer.html', appServer?.origin || process.env.HUB_WEB_URL || 'http://127.0.0.1:5174').href;
   if (imageViewerWindow && !imageViewerWindow.isDestroyed()) {
@@ -259,9 +284,10 @@ async function openImageViewer(payload) {
   }
   const viewer = new BrowserWindow(options);
   imageViewerWindow = viewer;
+  imageViewerRequests = new AbortController();
   viewer.once('ready-to-show', () => { if (!viewer.isDestroyed()) viewer.show(); });
   viewer.on('closed', () => {
-    if (imageViewerWindow === viewer) { imageViewerWindow = undefined; imageViewerData = null; }
+    if (imageViewerWindow === viewer) closeImageViewer(false);
   });
   viewer.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   viewer.webContents.on('will-navigate', (event, target) => {
@@ -278,6 +304,7 @@ async function openImageViewer(payload) {
 
 async function saveViewerImage(payload) {
   const viewer = imageViewerWindow;
+  const signal = imageViewerRequests.signal;
   const context = cacheContext;
   requireCache(context);
   if (!payload || typeof payload !== 'object') throw new Error('图片参数无效');
@@ -296,14 +323,23 @@ async function saveViewerImage(payload) {
     filters: [{ name: ext === 'png' ? 'PNG 图片' : ext === 'jpg' ? 'JPEG 图片' : 'WebP 图片', extensions: [ext] }],
   });
   if (result.canceled || !result.filePath) return { saved: false };
-  if (viewer.isDestroyed()) return { saved: false };
+  if (signal.aborted || viewer.isDestroyed()) return { saved: false };
   requireCache(context);
-  await fs.promises.writeFile(result.filePath, bytes);
-  return { saved: true, path: result.filePath };
+  const temporary = result.filePath + '.' + randomUUID() + '.part';
+  try {
+    await fs.promises.writeFile(temporary, bytes, { flag: 'wx', signal });
+    if (signal.aborted) return { saved: false };
+    requireCache(context);
+    await fs.promises.rename(temporary, result.filePath);
+    return { saved: true, path: result.filePath };
+  } finally {
+    await fs.promises.rm(temporary, { force: true });
+  }
 }
 
 async function saveViewerOriginal(payload) {
   const viewer = imageViewerWindow;
+  const signal = imageViewerRequests.signal;
   const context = cacheContext;
   requireCache(context);
   if (!payload || typeof payload.url !== 'string') throw new Error('图片地址无效');
@@ -323,25 +359,21 @@ async function saveViewerOriginal(payload) {
   });
   if (result.canceled || !result.filePath || viewer.isDestroyed()) return { saved: false };
   requireCache(context);
-  const controller = new AbortController();
-  const cancel = () => controller.abort();
-  viewer.once('closed', cancel);
   const temporary = result.filePath + '.' + randomUUID() + '.part';
   try {
     const response = await require('electron').session.defaultSession.fetch(url.href, {
-      credentials: 'include', headers: { 'X-Workforce-Client': 'desktop' }, redirect: 'error', signal: controller.signal,
+      credentials: 'include', headers: { 'X-Workforce-Client': 'desktop' }, redirect: 'error', signal,
     });
     if (!response.ok || !response.body || !response.headers.get('content-type')?.startsWith('image/')) {
       await response.body?.cancel();
       throw new Error('原图下载失败，请重试');
     }
-    await pipeline(response.body, fs.createWriteStream(temporary, { flags: 'wx' }), { signal: controller.signal });
-    if (viewer.isDestroyed()) return { saved: false };
+    await pipeline(response.body, fs.createWriteStream(temporary, { flags: 'wx' }), { signal });
+    if (signal.aborted || viewer.isDestroyed()) return { saved: false };
     requireCache(context);
     await fs.promises.rename(temporary, result.filePath);
     return { saved: true, path: result.filePath };
   } finally {
-    viewer.removeListener('closed', cancel);
     await fs.promises.rm(temporary, { force: true });
   }
 }
@@ -378,7 +410,7 @@ app.whenReady().then(async () => {
   handle('diagnostics:error', (_event, kind) => diagnostics.write('error', 'renderer-error', ['error', 'unhandledrejection'].includes(kind) ? kind : 'unknown'), { viewer: true });
   handle('image-viewer:open', (_event, payload) => openImageViewer(payload));
   handle('image-viewer:initial', () => imageViewerData, { viewerOnly: true });
-  handle('image-viewer:close', () => { imageViewerWindow?.close(); }, { viewerOnly: true });
+  handle('image-viewer:close', () => closeImageViewer(), { viewerOnly: true });
   handle('image-viewer:save-original', (_event, payload) => saveViewerOriginal(payload), { viewerOnly: true });
   handle('image-viewer:save', (_event, payload) => saveViewerImage(payload), { viewerOnly: true });
   handle('diagnostics:export', async () => {
@@ -400,7 +432,8 @@ app.whenReady().then(async () => {
     diagnostics.write('info', 'cache-cleared');
   });
   handle('storage:open-downloads', async () => { fs.mkdirSync(preferences.get().downloadDirectory, { recursive: true }); return shell.openPath(preferences.get().downloadDirectory); });
-  handle('media:get', async (_event, context, key, rawUrl) => {
+  handle('media:get', async (event, context, key, rawUrl) => {
+    const signal = event.sender === imageViewerWindow?.webContents ? imageViewerRequests?.signal : undefined;
     const scope = requireCache(context);
     if (typeof key !== 'string' || key.length > 512) throw new Error('媒体标识无效');
     const cached = assets.get(scope, key);
@@ -408,7 +441,7 @@ app.whenReady().then(async () => {
     const url = new URL(rawUrl, mainWindow.webContents.getURL());
     if (!['http:', 'https:'].includes(url.protocol) || ![new URL(mainWindow.webContents.getURL()).origin, backendOrigin].includes(url.origin)) throw new Error('媒体地址无效');
     try {
-      const response = await require('electron').session.defaultSession.fetch(url.href, { headers: { 'X-Workforce-Client': 'desktop' }, redirect: 'error' });
+      const response = await require('electron').session.defaultSession.fetch(url.href, { headers: { 'X-Workforce-Client': 'desktop' }, redirect: 'error', signal });
       if ([401, 403, 404].includes(response.status)) { assets.remove(scope, key); return null; }
       if (!response.ok) throw new Error('媒体获取失败');
       if (Number(response.headers.get('content-length')) > 15 * 1024 * 1024) throw new Error('媒体过大');
@@ -417,16 +450,14 @@ app.whenReady().then(async () => {
       requireCache(context);
       const entry = assets.put(scope, key, Buffer.concat(chunks), response.headers.get('content-type')?.split(';')[0]);
       return `data:${entry.mime};base64,${entry.base64}`;
-    } catch { return cached ? `data:${cached.mime};base64,${cached.base64}` : null; }
+    } catch { return !signal?.aborted && cacheContext === context && cached ? `data:${cached.mime};base64,${cached.base64}` : null; }
   }, { viewer: true });
   handle('cache:bind-account', () => bindCacheAccount());
   handle('cache:context', async () => { if (!activeAccount) await bindCacheAccount(); return cacheContext ?? null; }, { viewer: true });
   handle('cache:logout', async () => {
     accountGeneration++;
-    if (imageViewerWindow && !imageViewerWindow.isDestroyed()) imageViewerWindow.close();
-    downloads.cancelAll(); pendingDownloads.clear();
+    clearAccountResources();
     activeAccount = undefined; cacheContext = undefined; localStore.meta('account:' + backendOrigin, null);
-    for (const n of notifications.values()) n.close(); notifications.clear(); notified.clear();
     const cookies = require('electron').session.defaultSession.cookies;
     for (const cookie of await cookies.get({ name: 'SESSION' })) {
       await cookies.remove(`${cookie.secure ? 'https' : 'http'}://${cookie.domain.replace(/^\./, '')}${cookie.path}`, 'SESSION');
