@@ -30,8 +30,9 @@ import { downloadFile } from '@/services/download';
 import { currentContext, localStatus } from '@/services/localData';
 import { agentApi, contactsApi, fileApi, imApi } from '@/api';
 import type { AgentResponse, EmployeeFileResponse, EntityId, ImConversationSummaryResponse, ImGroupFileResponse, ImGroupNoticeResponse, ImMessageAttachment, ImMessageResponse } from '@/api/types';
-import { toMessageView, friendlyTime, TIME_DIVIDER_GAP, type MessageView } from '@/utils/message';
+import { toMessageView, friendlyTime, isImageAttachment, TIME_DIVIDER_GAP, type MessageView } from '@/utils/message';
 import { conversationTime, conversationWidth, resolveConversationId } from '@/utils/imLayout';
+import type { ImageViewerItem } from '@/utils/imageViewer';
 
 const session = useSessionStore();
 const im = useImStore();
@@ -71,6 +72,22 @@ const activeMessages = computed<MessageView[]>(() =>
     return { ...view, author: resolveSenderName(view) };
   }),
 );
+const imageGallery = computed<ImageViewerItem[]>(() => {
+  const items: ImageViewerItem[] = [];
+  for (const message of activeMessages.value) {
+    if (message.recalled) continue;
+    for (const attachment of message.attachments ?? []) {
+      if (!isImageAttachment(attachment)) continue;
+      items.push({
+        messageId: String(message.id),
+        attachmentRefId: String(attachment.attachmentRefId),
+        fileName: attachment.displayName,
+        fileSize: attachment.fileSize ?? null,
+      });
+    }
+  }
+  return items;
+});
 const activeTitle = computed(() => activeConversation.value?.title ?? '');
 const activeSubtitle = computed(() => {
   const c = activeConversation.value;
@@ -1253,6 +1270,7 @@ onBeforeUnmount(() => {
                 :show-avatar="item.head"
                 :quote="resolveQuote(item.message.quotedMessageId)"
                 :mention-names="allMentionNames"
+                :image-gallery="imageGallery"
                 @action="openMessageMenu"
                 @attachment="(file) => openAttachment(file, item.message)"
                 @quote="jumpToQuoted"

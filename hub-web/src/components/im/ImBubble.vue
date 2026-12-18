@@ -13,6 +13,7 @@ import HubAvatar from '../base/HubAvatar.vue';
 import type { ImageVariant, ImMessageAttachment } from '@/api/types';
 import { isImageAttachment, isVideoAttachment, type MessageView } from '@/utils/message';
 import { fetchImImageUrl, type ImImageRef } from '@/services/imImage';
+import { formatFileSize as fileSize, type ImageViewerItem } from '@/utils/imageViewer';
 
 const props = withDefaults(defineProps<{
   message: MessageView;
@@ -22,12 +23,15 @@ const props = withDefaults(defineProps<{
   showAvatar?: boolean;
   quote?: { id: string; author: string; body: string } | null;
   mentionNames?: string[];
+  /** 当前已加载的会话图片，供独立查看窗口左右切换 */
+  imageGallery?: ImageViewerItem[];
 }>(), {
   avatarUrl: '',
   avatarLabel: '',
   showAvatar: true,
   quote: null,
   mentionNames: () => [],
+  imageGallery: () => [],
 });
 
 const emit = defineEmits<{
@@ -85,7 +89,26 @@ async function loadThumb(f: ImMessageAttachment) {
     thumbFailed.value[key] = !thumbUrls.value[key];
   }
 }
-async function openImage(f: ImMessageAttachment) {
+function openImage(f: ImMessageAttachment) {
+  const bridge = window.workforceDesktop;
+  if (!bridge?.openImageViewer) { void openInlineImage(f); return; }
+  const single: ImageViewerItem = {
+    messageId: String(props.message.id),
+    attachmentRefId: String(f.attachmentRefId),
+    fileName: f.displayName,
+    fileSize: f.fileSize ?? null,
+  };
+  const found = props.imageGallery.findIndex((item) => item.messageId === single.messageId
+    && item.attachmentRefId === single.attachmentRefId);
+  const start = found < 0 ? 0 : Math.max(0, found - 1000);
+  const images = found < 0 ? [single] : props.imageGallery.slice(start, start + 2000);
+  void bridge.openImageViewer({
+    conversationId: String(props.message.conversationId),
+    index: found < 0 ? 0 : found - start,
+    images,
+  }).then((opened) => { if (!opened) void openInlineImage(f); }).catch(() => openInlineImage(f));
+}
+async function openInlineImage(f: ImMessageAttachment) {
   lightbox.value = {
     refId: String(f.attachmentRefId), file: f, previewUrl: '', previewLoading: true,
     originalUrl: '', originalLoading: false, originalFailed: false,
@@ -210,12 +233,6 @@ const bodySegments = computed(() => {
 function openMenu(event: MouseEvent) {
   event.stopPropagation();
   emit('action', props.message, event);
-}
-function fileSize(bytes?: number | null) {
-  if (!bytes) return '';
-  if (bytes < 1024) return `${bytes}B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
 }
 </script>
 

@@ -44,6 +44,11 @@ interface WorkforceDesktopBridge {
   removeMessage(context: string, messageId: string): Promise<void>;
   clearMessages(context: string, conversationId: string): Promise<void>;
   writeLocalUpload(uploadPath: string, content: number[]): Promise<void>;
+  openImageViewer(payload: import('./src/utils/imageViewer').ImageViewerPayload): Promise<boolean>;
+  initialImageViewerData(): Promise<import('./src/utils/imageViewer').ImageViewerPayload | null>;
+  closeImageViewer(): Promise<void>;
+  saveOriginalImage(payload: { fileName: string; url: string }): Promise<{ saved: boolean; path?: string }>;
+  saveImage(payload: { fileName: string; dataUrl: string }): Promise<{ saved: boolean; path?: string }>;
 }
 
 interface Window {

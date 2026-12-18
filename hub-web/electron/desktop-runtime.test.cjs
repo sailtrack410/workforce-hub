@@ -18,14 +18,17 @@ async function runtime() {
   });
   class BrowserWindow extends EventEmitter {
     constructor(options) {
-      super(); BrowserWindow.instance = this; this.options = options; this.focused = false;
+      super(); this.options = options; this.focused = false; this.destroyed = false; this.urls = [];
+      BrowserWindow.instances.push(this);
       this.webContents = new EventEmitter();
       Object.assign(this.webContents, { session: { webRequest: { onCompleted() {} } }, getURL: () => 'http://127.0.0.1:5174', setWindowOpenHandler() {}, downloadURL: (url) => downloads.push(url), send: (_event, route) => { this.route = route; } });
     }
-    loadURL() {} show() { this.hidden = false; } hide() { this.hidden = true; } focus() { this.focused = true; }
-    isDestroyed() { return false; } isMinimized() { return false; } isFocused() { return this.focused; }
+    loadURL(url) { if (url) this.urls.push(url); } show() { this.hidden = false; } hide() { this.hidden = true; } focus() { this.focused = true; } restore() {}
+    close() { if (this.destroyed) return; this.destroyed = true; this.emit('closed'); }
+    isDestroyed() { return this.destroyed; } isMinimized() { return false; } isFocused() { return this.focused; }
     getNormalBounds() { return { x: 45, y: 50, width: 1100, height: 760 }; } isMaximized() { return false; }
   }
+  BrowserWindow.instances = [];
   class Notification extends EventEmitter {
     static isSupported() { return true; }
     constructor(options) { super(); this.options = options; }
@@ -34,19 +37,31 @@ async function runtime() {
   const session = new EventEmitter();
   let user = { userId: '1001', displayName: 'Fixture A' };
   let offline = false;
-  session.fetch = async () => { if (offline) throw new Error('offline'); return new Response(JSON.stringify({ code: 0, data: user })); };
+  session.fetch = async (url) => {
+    if (String(url).endsWith('/api/employee/auth/me')) {
+      if (offline) throw new Error('offline');
+      return new Response(JSON.stringify({ code: 0, data: user }));
+    }
+    return new Response(new Uint8Array([137, 80, 78, 71]), { status: 200, headers: { 'content-type': 'image/png', 'content-length': '4' } });
+  };
   session.cookies = { get: async () => [], remove: async () => {} };
   const electron = { app, BrowserWindow, Notification, session: { defaultSession: session }, ipcMain: { handle: (key, callback) => handlers.set(key, callback), on() {} },
-    screen: { getAllDisplays: () => [{ workArea: { x: 0, y: 0, width: 1440, height: 900 } }] },
-    dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: [dir] }), showErrorBox: () => assert.fail('Unexpected dialog') }, shell: {},
+    screen: { getAllDisplays: () => [{ workArea: { x: 0, y: 0, width: 1440, height: 900 } }], getDisplayMatching: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }) },
+    dialog: {
+      showOpenDialog: async () => ({ canceled: false, filePaths: [dir] }),
+      showSaveDialog: async (_window, options) => ({ canceled: false, filePath: path.join(dir, path.basename(options.defaultPath)) }),
+      showErrorBox: () => assert.fail('Unexpected dialog'),
+    }, shell: {},
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8'), {
-    __dirname, process: { platform: 'darwin', env: {} }, console, setTimeout, clearTimeout, setInterval, clearInterval, URL,
+    __dirname, process: { platform: 'darwin', env: {} }, console, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams, Buffer, AbortController,
     require: (name) => name === 'electron' ? electron : name === './message-store.cjs' ? { MessageStore: class { close() {} } } : require(name),
   });
   await app.ready;
-  const win = BrowserWindow.instance;
-  return { dir, win, shown, downloads, session, setUser: (value) => { user = value; }, setOffline: (value) => { offline = value; }, invoke: (key, ...values) => handlers.get(key)({ sender: win.webContents }, ...values),
+  const win = BrowserWindow.instances[0];
+  return { dir, win, windows: BrowserWindow.instances, shown, downloads, session, setUser: (value) => { user = value; }, setOffline: (value) => { offline = value; },
+    invoke: (key, ...values) => handlers.get(key)({ sender: win.webContents }, ...values),
+    invokeAs: (sender, key, ...values) => handlers.get(key)({ sender }, ...values),
     cleanup: () => { app.emit('before-quit'); app.emit('will-quit'); fs.rmSync(dir, { recursive: true, force: true }); } };
 }
 
@@ -122,5 +137,76 @@ test('原生目录选择写入配置，实际下载事件使用该目录，后�
     r.win.emit('close', { preventDefault: () => { prevented = true; } });
     assert.equal(prevented, true); assert.equal(r.win.hidden, true);
     assert.equal(r.invoke('settings:get').windowState.width, 1100);
+  } finally { r.cleanup(); }
+});
+
+
+test('图片查看独立窗口加载静态入口与初始清单，可左右切换并读写本地媒体', async () => {
+  const r = await runtime();
+  try {
+    const payload = {
+      conversationId: '1', index: 1,
+      images: [
+        { messageId: '2', attachmentRefId: '3', fileName: '图 1.png', fileSize: 819435 },
+        { messageId: '4', attachmentRefId: '5', fileName: '团建合影.jpg', fileSize: 3355443 },
+      ],
+    };
+    assert.equal(await r.invoke('image-viewer:open', payload), true);
+    assert.equal(r.windows.length, 2);
+    const viewer = r.windows[1];
+    assert.equal(viewer.options.backgroundColor, '#14171c');
+    assert.equal(viewer.options.minWidth, 480);
+    assert.equal(viewer.options.titleBarStyle, 'hiddenInset');
+    assert.equal(viewer.options.webPreferences.contextIsolation, true);
+    assert.equal(viewer.urls[0], 'http://127.0.0.1:5174/image-viewer.html');
+    const initial = await r.invokeAs(viewer.webContents, 'image-viewer:initial');
+    assert.deepEqual(JSON.parse(JSON.stringify(initial)), payload);
+    await assert.rejects(() => r.invoke('image-viewer:open', { ...payload, images: [{ messageId: 'x', attachmentRefId: '3', fileName: 'a' }] }), /图片参数无效/);
+    await assert.rejects(() => r.invoke('image-viewer:open', { ...payload, images: [] }), /图片参数无效/);
+    await r.invoke('image-viewer:open', {
+      conversationId: '1', index: 0,
+      images: [{ messageId: '9', attachmentRefId: '10', fileName: '下一张.png' }],
+    });
+    assert.equal(r.windows.length, 2);
+    assert.equal(viewer.urls[1], 'http://127.0.0.1:5174/image-viewer.html');
+    const reused = await r.invokeAs(viewer.webContents, 'image-viewer:initial');
+    assert.equal(reused.images[0].attachmentRefId, '10');
+    assert.equal(reused.index, 0);
+    assert.throws(() => r.invoke('image-viewer:initial'), /调用来源无效/);
+
+    const asViewer = (key, ...values) => r.invokeAs(viewer.webContents, key, ...values);
+    await r.invoke('cache:bind-account');
+    const context = await asViewer('cache:context');
+    assert.ok(context);
+    const media = await asViewer('media:get', context, 'im:1:2:3:THUMB', 'http://127.0.0.1:5174/api/employee/im/attachments/download/DL1');
+    assert.equal(media, 'data:image/png;base64,iVBORw==');
+    assert.throws(() => r.invoke('image-viewer:save', { fileName: 'a.png', dataUrl: 'data:image/png;base64,iVBORw==' }), /调用来源无效/);
+    const saved = await asViewer('image-viewer:save', { fileName: '团建合影.png', dataUrl: 'data:image/png;base64,iVBORw==' });
+    assert.equal(saved.saved, true);
+    assert.equal(path.basename(saved.path), '团建合影.png');
+    assert.deepEqual([...fs.readFileSync(saved.path)], [137, 80, 78, 71]);
+    await assert.rejects(() => asViewer('image-viewer:save', { fileName: 'a.png', dataUrl: 'not-an-image' }), /图片数据无效/);
+    const originalBytes = new Uint8Array(16 * 1024 * 1024);
+    originalBytes[0] = 137; originalBytes[originalBytes.length - 1] = 71;
+    const originalFetch = r.session.fetch;
+    r.session.fetch = (url, options) => String(url).endsWith('/IMDL10')
+      ? Promise.resolve(new Response(originalBytes, { status: 200, headers: { 'content-type': 'image/png' } }))
+      : originalFetch(url, options);
+    const original = await asViewer('image-viewer:save-original', {
+      fileName: '原始合影.png', url: '/api/employee/im/attachments/download/IMDL10',
+    });
+    assert.equal(original.saved, true);
+    assert.equal(path.basename(original.path), '原始合影.png');
+    assert.deepEqual(fs.readFileSync(original.path), Buffer.from(originalBytes));
+    assert.equal(fs.readdirSync(r.dir).some((item) => item.endsWith('.part')), false);
+    await assert.rejects(() => asViewer('image-viewer:save-original', {
+      fileName: 'a.png', url: 'https://example.com/api/employee/im/attachments/download/IMDL10',
+    }), /图片地址无效/);
+    assert.throws(() => r.invoke('image-viewer:save-original', {}), /调用来源无效/);
+    await r.invoke('cache:logout');
+
+    assert.equal(viewer.destroyed, true);
+    await r.invoke('image-viewer:open', payload);
+    assert.equal(r.windows.length, 3);
   } finally { r.cleanup(); }
 });
