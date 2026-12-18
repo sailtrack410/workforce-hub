@@ -362,7 +362,11 @@ class ImageVariantServiceTest {
         when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(ready);
         when(storageProvider.loadObject("local", ready.thumbObjectKey())).thenThrow(new BizException(503, "暂不可用"));
 
-        assertVariantUnavailable();
+        BizException error = org.junit.jupiter.api.Assertions.assertThrows(BizException.class, () ->
+            service.loadForDownload(88L, "LOCAL", "local", "2026/12/a.png", "image/png", "THUMB"));
+        var response = new com.workforcehub.common.exception.GlobalExceptionHandler().handleBizException(error);
+        assertEquals(503, response.getStatusCode().value());
+        assertEquals(100503, response.getBody().getCode());
 
         verify(fileObjectRepository, org.mockito.Mockito.after(100).never()).markReadyVariantMissing(any(), eq(true), any());
         verify(storageProvider, never()).loadObject("local", ready.objectKey());

@@ -1,6 +1,7 @@
 package com.workforcehub.file.storage;
 
 import com.workforcehub.common.exception.BizException;
+import com.workforcehub.common.exception.BusinessErrorCode;
 import io.minio.GetObjectArgs;
 import io.minio.GetObjectResponse;
 import io.minio.GetPresignedObjectUrlArgs;
@@ -119,9 +120,9 @@ public class MinioStorageProvider implements StorageProvider {
             if ("NoSuchKey".equals(code) || "NoSuchObject".equals(code)) {
                 throw new StorageObjectMissingException();
             }
-            throw new BizException(503, "文件服务暂不可用，请稍后重试");
+            throw new BizException(BusinessErrorCode.SERVICE_UNAVAILABLE, "文件服务暂不可用，请稍后重试");
         } catch (Exception e) {
-            throw new BizException(503, "文件服务暂不可用，请稍后重试");
+            throw new BizException(BusinessErrorCode.SERVICE_UNAVAILABLE, "文件服务暂不可用，请稍后重试");
         }
     }
 

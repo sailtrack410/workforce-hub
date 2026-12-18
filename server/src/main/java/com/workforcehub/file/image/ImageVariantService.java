@@ -133,7 +133,8 @@ public class ImageVariantService {
                         }
                     });
                 }
-            } catch (RuntimeException e) {
+            } catch (BizException e) {
+                if (e.getHttpStatus().is5xxServerError()) throw e;
                 log.warn("图片档位读取失败 attachmentRefId={} variant={}", attachmentRefId, imageVariant, e);
             }
         }
