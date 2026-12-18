@@ -46,6 +46,7 @@ public class ImageVariantService {
     private final AttachmentRefRepository attachmentRefRepository;
     private final StorageProviderRegistry storageProviderRegistry;
     private final ImageVariantGenerator generator;
+    private final ImageVariantProperties properties;
 
     // 解码图片比较占用内存，同一时刻只处理一张，适配小规格服务器
     private final ReentrantLock lock = new ReentrantLock();
@@ -58,11 +59,13 @@ public class ImageVariantService {
     public ImageVariantService(FileObjectRepository fileObjectRepository,
                                AttachmentRefRepository attachmentRefRepository,
                                StorageProviderRegistry storageProviderRegistry,
-                               ImageVariantGenerator generator) {
+                               ImageVariantGenerator generator,
+                               ImageVariantProperties properties) {
         this.fileObjectRepository = fileObjectRepository;
         this.attachmentRefRepository = attachmentRefRepository;
         this.storageProviderRegistry = storageProviderRegistry;
         this.generator = generator;
+        this.properties = properties;
     }
 
     /** 解析下载请求中的图片档位：缺省或 ORIGINAL 归一为空（原图），只接受 THUMB / PREVIEW。 */
@@ -175,7 +178,17 @@ public class ImageVariantService {
     }
 
     private void generate(ImageVariantRow row) throws IOException {
-        ImageVariantGenerator.Result result = generator.generate(readSource(row), row.mimeType());
+        int limit = (int) Math.max(0, Math.min(properties.getMaxSourceBytes(), Integer.MAX_VALUE - 8L));
+        if (row.fileSize() != null && row.fileSize() > limit) {
+            fileObjectRepository.markImageVariantStatus(row.id(), STATUS_SKIPPED);
+            return;
+        }
+        byte[] source = readSource(row, limit);
+        if (source == null) {
+            fileObjectRepository.markImageVariantStatus(row.id(), STATUS_SKIPPED);
+            return;
+        }
+        ImageVariantGenerator.Result result = generator.generate(source, row.mimeType());
         if (!ImageVariantGenerator.STATUS_READY.equals(result.status())) {
             fileObjectRepository.markImageVariantStatus(row.id(), STATUS_SKIPPED);
             return;
@@ -201,11 +214,15 @@ public class ImageVariantService {
         );
     }
 
-    private byte[] readSource(ImageVariantRow row) throws IOException {
+    private byte[] readSource(ImageVariantRow row, int limit) throws IOException {
         StorageObjectResource object = storageProviderRegistry.require(row.storageProvider())
             .loadObject(row.bucketName(), row.objectKey());
         try (InputStream inputStream = object.resource().getInputStream()) {
-            return inputStream.readAllBytes();
+            if (object.size() != null && object.size() > limit) {
+                return null;
+            }
+            byte[] source = inputStream.readNBytes(limit + 1);
+            return source.length <= limit ? source : null;
         }
     }
 

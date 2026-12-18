@@ -17,12 +17,14 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.springframework.core.io.ByteArrayResource;
+import org.springframework.core.io.InputStreamResource;
 
 import javax.imageio.ImageIO;
 import java.awt.Color;
 import java.awt.Graphics2D;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.IOException;
 import java.util.Random;
 
@@ -52,11 +54,13 @@ class ImageVariantServiceTest {
     private StorageProvider storageProvider;
 
     private ImageVariantService service;
+    private ImageVariantProperties properties;
 
     @BeforeEach
     void setUp() {
+        properties = new ImageVariantProperties();
         service = new ImageVariantService(fileObjectRepository, attachmentRefRepository, storageProviderRegistry,
-            new ImageVariantGenerator(new ImageVariantProperties()));
+            new ImageVariantGenerator(properties), properties);
         when(storageProviderRegistry.require("LOCAL")).thenReturn(storageProvider);
     }
 
@@ -80,6 +84,36 @@ class ImageVariantServiceTest {
             eq(FILE_OBJECT_ID), eq(3200), eq(2000),
             eq("2026/12/a.png.thumb.jpg"), eq((long) contents.getAllValues().get(0).length),
             eq("2026/12/a.png.preview.jpg"), eq((long) contents.getAllValues().get(1).length));
+    }
+
+    @Test
+    void skipsOversizeMetadataBeforeOpeningStorage() {
+        properties.setMaxSourceBytes(8);
+        stubRow(pendingRow("image/png"), rowWithStatus("SKIPPED"));
+
+        assertEquals("SKIPPED", service.ensureVariants(FILE_OBJECT_ID).imageVariantStatus());
+
+        verify(storageProvider, never()).loadObject(any(), any());
+        verify(fileObjectRepository).markImageVariantStatus(FILE_OBJECT_ID, "SKIPPED");
+    }
+
+    @Test
+    void readsAtMostOneByteOverLimitWhenStorageSizeIsUnreliable() throws IOException {
+        properties.setMaxSourceBytes(8);
+        ImageVariantRow pending = new ImageVariantRow(FILE_OBJECT_ID, "LOCAL", "local", "2026/12/a.png",
+            5L, "image/png", null, null, null, null);
+        stubRow(pending, rowWithStatus("SKIPPED"));
+        InputStream source = org.mockito.Mockito.mock(InputStream.class);
+        when(source.readNBytes(9)).thenReturn(new byte[9]);
+        when(storageProvider.loadObject("local", "2026/12/a.png"))
+            .thenReturn(new StorageObjectResource(new InputStreamResource(source), 5L));
+
+        assertEquals("SKIPPED", service.ensureVariants(FILE_OBJECT_ID).imageVariantStatus());
+
+        verify(source).readNBytes(9);
+        verify(source).close();
+        verify(source, never()).readAllBytes();
+        verify(storageProvider, never()).putObject(any(), any(), any(), any());
     }
 
     @Test
