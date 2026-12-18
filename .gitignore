@@ -10,6 +10,7 @@ tmp/
 .env
 .env.*
 !.env.example
+/deploy/deploy.env
 
 # Build outputs
 target/
