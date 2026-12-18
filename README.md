@@ -28,15 +28,15 @@
 |----|------|
 | 后端 | Java 17、Spring Boot 3.x、Spring Security（Session + Redis）、MyBatis、Flowable、Spring AI、WebSocket (STOMP)、Flyway |
 | 管理后台 | Vue3 + TypeScript + Vite + Pinia |
-| 员工端 | Vue3 + TypeScript + Vite + Pinia（消息优先风格） |
+| 员工工作台（开发与审批验收） | `hub-web`：Vue3 + TypeScript + Vite + Pinia；桌面端沿用同一套界面 |
 | 存储 | MySQL 8（主业务库）、PostgreSQL + pgvector（RAG 向量检索）、Redis（会话/缓存）、MinIO（对象存储） |
 
 ### 架构总览
 
 ```
-employee-web ─┐
-              ├─> Nginx ─> Spring Boot 模块化单体 ─> MySQL
-admin-web   ──┘              │  ├─ auth/org/workflow/attendance/leave
+employee-web / admin-web ─> Nginx ─┐
+hub-web（本地开发）─────> Vite 代理 ─┴─> Spring Boot 模块化单体 ─> MySQL
+                             │  ├─ auth/org/workflow/attendance/leave
                              │  ├─ im/contact/file/ragflow
                              │  └─ agent/plugin/system/common
                              ├─> PostgreSQL + pgvector（向量检索）
@@ -51,24 +51,30 @@ admin-web   ──┘              │  ├─ auth/org/workflow/attendance/leav
 ### Docker Compose 一键部署
 
 ```bash
-cp deploy/deploy.env.example .env   # 填写数据库、MinIO 等占位值
-docker compose up -d --build
+cp deploy/deploy.env.example deploy/deploy.env   # 填写数据库、MinIO 等配置
+docker compose --env-file deploy/deploy.env up -d --build
 ```
 
-服务组成：`web`（Nginx，默认 80）、`server`（8080）、`mysql`、`redis`、`minio`、`mailpit`。详细步骤见 [docs/部署与交付/部署与初始化.md](docs/部署与交付/部署与初始化.md)。
+默认镜像仍托管兼容员工端 `employee-web`（`/`）和管理后台（`/admin/`），**不包含 `hub-web`**。新建审批的开发与验收请用下方的员工工作台，不使用兼容入口。详细步骤见 [docs/部署与交付/部署与初始化.md](docs/部署与交付/部署与初始化.md)。
 
 ### 本地开发
 
 ```bash
 cp .env.example .env                # 后端启动时自动读取根目录 .env
 
-cd server && mvn spring-boot:run    # 后端，默认 8080
-
-cd admin-web && npm install && npm run dev      # 管理后台
-cd employee-web && npm install && npm run dev   # 员工端
+(cd server && mvn spring-boot:run)   # 后端，默认 8080
 ```
 
-> 环境变量只存占位值，真实密码与密钥一律放在本地 `.env`，不会提交到仓库。
+后端启动后，在不同终端从仓库根目录启动对应前端：
+
+```bash
+(cd hub-web && npm ci && npm run dev)     # 员工工作台，127.0.0.1:5174
+(cd admin-web && npm ci && npm run dev)   # 管理后台，localhost:5173
+```
+
+从 [员工工作台登录](http://127.0.0.1:5174/#/login)，进入「审批」发起请假、补卡等申请。维护兼容端时再运行 `employee-web`；它与 `hub-web` 默认都占用 5174，不能用默认端口同时启动。
+
+> 环境变量只存占位值，真实密码与密钥只保存在本地 `.env` 或 `deploy/deploy.env`，不会提交到仓库。
 
 ## 文档
 
