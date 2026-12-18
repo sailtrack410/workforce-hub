@@ -105,25 +105,36 @@ public class MinioStorageProvider implements StorageProvider {
 
     @Override
     public StorageObjectResource loadObject(String bucketName, String objectKey) {
+        GetObjectResponse object;
         try {
-            StatObjectResponse stat = minioClient.statObject(StatObjectArgs.builder()
-                .bucket(bucketName)
-                .object(objectKey)
-                .build());
-            GetObjectResponse object = minioClient.getObject(GetObjectArgs.builder()
-                .bucket(bucketName)
-                .object(objectKey)
-                .build());
-            return new StorageObjectResource(new InputStreamResource(object), stat.size());
+            // MinIO SDK 对 HEAD 的无响应体 404 会合成 NoSuchKey，不能用来判断图片确实缺失。
+            object = minioClient.getObject(GetObjectArgs.builder().bucket(bucketName).object(objectKey).build());
         } catch (ErrorResponseException e) {
             String code = e.errorResponse().code();
-            if ("NoSuchKey".equals(code) || "NoSuchObject".equals(code)) {
+            String header = e.response() == null ? null : e.response().header("x-minio-error-code");
+            if (isMissingObject(code) && (header == null || isMissingObject(header))) {
                 throw new StorageObjectMissingException();
             }
             throw new BizException(BusinessErrorCode.SERVICE_UNAVAILABLE, "文件服务暂不可用，请稍后重试");
         } catch (Exception e) {
             throw new BizException(BusinessErrorCode.SERVICE_UNAVAILABLE, "文件服务暂不可用，请稍后重试");
         }
+        try {
+            String header = object.headers().get("Content-Length");
+            // 仅在流缺少长度时用 HEAD 补元数据；HEAD 错误不参与缺失分类。
+            long size = header == null
+                ? minioClient.statObject(StatObjectArgs.builder().bucket(bucketName).object(objectKey).build()).size()
+                : Long.parseLong(header);
+            if (size < 0) throw new IllegalStateException("图片长度未知");
+            return new StorageObjectResource(new InputStreamResource(object), size);
+        } catch (Exception e) {
+            try { object.close(); } catch (Exception ignored) { /* 保留初始错误 */ }
+            throw new BizException(BusinessErrorCode.SERVICE_UNAVAILABLE, "文件服务暂不可用，请稍后重试");
+        }
+    }
+
+    private static boolean isMissingObject(String code) {
+        return "NoSuchKey".equals(code) || "NoSuchObject".equals(code);
     }
 
     @Override
