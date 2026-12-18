@@ -4,6 +4,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('workforceDesktop', {
   platform: process.platform,
   bindCacheAccount: () => ipcRenderer.invoke('cache:bind-account'),
+  checkCacheConnectivity: (...args) => ipcRenderer.invoke('cache:connectivity', ...args),
   cacheContext: () => ipcRenderer.invoke('cache:context'),
   logoutCache: () => ipcRenderer.invoke('cache:logout'),
   cacheGet: (context, key) => ipcRenderer.invoke('cache:get', context, key),

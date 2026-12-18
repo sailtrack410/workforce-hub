@@ -46,7 +46,7 @@ async function runtime({ fakeTimers = false } = {}) {
     show() { shown.push(this); } close() { this.emit('close'); }
   }
   const session = new EventEmitter();
-  let user = { userId: '1001', displayName: 'Fixture A' };
+  let user = { userId: '1001', loginName: 'fixture-a', displayName: 'Fixture A' };
   let offline = false;
   session.fetch = async (url) => {
     if (String(url).endsWith('/api/employee/auth/me')) {
@@ -65,7 +65,7 @@ async function runtime({ fakeTimers = false } = {}) {
     }, shell: {},
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8'), {
-    __dirname, process: { platform: 'darwin', env: {} }, console, setTimeout: setRuntimeTimeout, clearTimeout: clearRuntimeTimeout, setInterval, clearInterval, URL, URLSearchParams, Buffer, AbortController, Date: RuntimeDate,
+    __dirname, process: { platform: 'darwin', env: {} }, console, setTimeout: setRuntimeTimeout, clearTimeout: clearRuntimeTimeout, setInterval, clearInterval, URL, URLSearchParams, Buffer, AbortController, AbortSignal, Date: RuntimeDate,
     require: (name) => name === 'electron' ? electron : name === './message-store.cjs' ? { MessageStore: class { close() {} } } : require(name),
   });
   await app.ready;
@@ -379,5 +379,86 @@ test('重新在线核验后旧离线定时器不会清理账号或窗口', async
     assert.equal(viewer.destroyed, false);
     assert.equal(await r.invoke('cache:context'), context);
     assert.deepEqual(JSON.parse(JSON.stringify(await r.invokeAs(viewer.webContents, 'image-viewer:initial'))), viewerFixture);
+  } finally { r.cleanup(); }
+});
+
+
+test('正常业务离线及恢复提示都用实际 auth/me 绑定，恢复后不被旧截止时间关窗', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('image-viewer:open', viewerFixture);
+    const viewer = r.windows[1];
+    const context = await r.invoke('cache:context');
+    const originalFetch = r.session.fetch;
+    let down = true;
+    const auth = [];
+    r.session.fetch = (url, opts) => {
+      if (!String(url).endsWith('/api/employee/auth/me')) return originalFetch(url, opts);
+      auth.push({ down, credentials: opts.credentials });
+      return down ? Promise.resolve(new Response(null, { status: 503 })) : originalFetch(url, opts);
+    };
+
+    assert.equal((await r.invoke('reminders:check', context, true)).offline, true);
+    assert.equal(viewer.destroyed, false);
+    r.advanceBy(OFFLINE_MAX_AGE_MS - 10, true);
+    down = false;
+    assert.equal((await r.invoke('reminders:check', context, false)).offline, false);
+    r.advanceBy(1000, true);
+    r.resume();
+
+    assert.deepEqual(auth, [{ down: true, credentials: 'include' }, { down: false, credentials: 'include' }]);
+    assert.equal(viewer.destroyed, false);
+    assert.equal(await r.invoke('cache:context'), context);
+  } finally { r.cleanup(); }
+});
+
+test('先在线再收到业务离线提示后，没有手工绑定也会到期清理', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('image-viewer:open', viewerFixture);
+    const viewer = r.windows[1];
+    const context = await r.invoke('cache:context');
+    r.setOffline(true);
+    assert.equal((await r.invoke('reminders:check', context, true)).offline, true);
+    r.advanceBy(OFFLINE_MAX_AGE_MS, true);
+    assert.equal(viewer.destroyed, true);
+    assert.equal(await r.invoke('cache:context'), null);
+  } finally { r.cleanup(); }
+});
+
+test('后台联网核验收到旧 401 不会清理已经换绑的新登录账号', async () => {
+  const r = await runtime();
+  try {
+    await r.invoke('image-viewer:open', viewerFixture);
+    const originalFetch = r.session.fetch;
+    let finish;
+    let oldSignal;
+    r.session.fetch = (url, opts) => {
+      oldSignal = opts.signal;
+      return new Promise((resolve) => { finish = resolve; });
+    };
+    const oldCheck = r.invoke('cache:connectivity', '1001', 'fixture-a', false, true);
+    assert.ok(finish);
+    r.setUser({ userId: '1002', loginName: 'fixture-b', displayName: 'Fixture B' });
+    r.session.fetch = originalFetch;
+    assert.equal((await r.invoke('cache:bind-account')).user.userId, '1002');
+    const context = await r.invoke('cache:context');
+    assert.equal(oldSignal.aborted, true);
+    finish(new Response(null, { status: 401 }));
+
+    assert.equal(await oldCheck, undefined);
+    assert.equal(await r.invoke('cache:context'), context);
+    assert.equal(await r.invoke('cache:connectivity', '1001', 'fixture-a', false, true), null);
+  } finally { r.cleanup(); }
+});
+
+test('后台联网核验不会将同一用户名下另一租户附着到现有窗口', async () => {
+  const r = await runtime();
+  try {
+    await r.invoke('image-viewer:open', viewerFixture);
+    r.setUser({ userId: '1001', loginName: 'fixture-a', tenantId: 'another-tenant', displayName: 'Fixture A' });
+    assert.equal(await r.invoke('cache:connectivity', '1001', 'fixture-a', false, true), null);
+    assert.equal(r.windows[1].destroyed, true);
+    assert.equal(await r.invoke('cache:context'), null);
   } finally { r.cleanup(); }
 });

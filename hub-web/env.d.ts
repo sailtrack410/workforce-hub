@@ -3,6 +3,8 @@
 interface WorkforceDesktopBridge {
   platform: string;
   bindCacheAccount(): Promise<{ user: import('./src/api/types').CurrentUserResponse; offline: boolean } | null>;
+  checkCacheConnectivity(userId: string, loginName: string, offline: boolean, urgent: boolean):
+    Promise<{ user: import('./src/api/types').CurrentUserResponse; offline: boolean } | null | undefined>;
   cacheContext(): Promise<string | null>;
   logoutCache(): Promise<void>;
   cacheGet(context: string, key: string): Promise<{ value: unknown; updatedAt: number } | null>;

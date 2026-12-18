@@ -51,6 +51,9 @@ const downloadPaths = new Set();
 const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 let offlineDeadline;
 let offlineExpiryTimer;
+let lastConnectivityProbe;
+const CONNECTIVITY_PROBE_INTERVAL_MS = 30_000;
+const ONLINE_RECHECK_INTERVAL_MS = 5 * 60_000;
 
 function closeImageViewer(destroy = true) {
   imageViewerRevision++;
@@ -63,6 +66,8 @@ function closeImageViewer(destroy = true) {
 }
 
 function clearAccountResources() {
+  lastConnectivityProbe = undefined;
+  remindersOffline = false;
   closeImageViewer();
   downloads?.cancelAll();
   pendingDownloads.clear();
@@ -95,6 +100,8 @@ function scheduleOfflineExpiry(deadline) {
 
 function clearAccountBinding() {
   accountGeneration++;
+  binding?.controller.abort();
+  binding = undefined;
   clearOfflineExpiry();
   clearAccountResources();
   activeAccount = undefined;
@@ -102,14 +109,27 @@ function clearAccountBinding() {
   localStore.meta('account:' + backendOrigin, null);
 }
 
-async function bindCacheAccount() {
-  if (binding) return binding;
-  binding = (async () => {
-    const generation = accountGeneration;
+async function bindCacheAccount(context) {
+  const expectedScope = context === undefined ? undefined : requireCache(context);
+  if (binding) {
+    if (binding.context === context) return binding.result;
+    // 显式登录/启动可以盖过后台核验，但后台不能覆盖正在改变身份的操作。
+    if (context !== undefined) return undefined;
+    binding.controller.abort();
+  }
+  const job = { context, controller: new AbortController() };
+  binding = job;
+  const generation = accountGeneration;
+  const current = () => job === binding && generation === accountGeneration
+    && (context === undefined || context === cacheContext);
+  job.result = (async () => {
     try {
       const authOrigin = appServer?.origin || (mainWindow ? new URL(mainWindow.webContents.getURL()).origin : backendOrigin);
-      const response = await require('electron').session.defaultSession.fetch(authOrigin + '/api/employee/auth/me', { credentials: 'include', headers: { 'X-Workforce-Client': 'desktop' } });
-      if (generation !== accountGeneration) return null;
+      const response = await require('electron').session.defaultSession.fetch(authOrigin + '/api/employee/auth/me', {
+        credentials: 'include', headers: { 'X-Workforce-Client': 'desktop' }, redirect: 'error',
+        signal: AbortSignal.any([job.controller.signal, AbortSignal.timeout(8000)]),
+      });
+      if (!current()) return undefined;
       if (response.status === 401 || response.status === 403) {
         clearAccountBinding();
         return null;
@@ -118,15 +138,19 @@ async function bindCacheAccount() {
       const envelope = JSON.parse((await response.text()).replace(/("userId"\s*:\s*)(\d{16,})/g, '$1"$2"'));
       const user = envelope.data;
       if (envelope.code !== 0 || user?.userId == null) throw new Error('会话无效');
-      if (generation !== accountGeneration) return null;
+      if (!current()) return undefined;
       const scope = createHash('sha256').update(`${backendOrigin}\n${user.tenantId ?? 'default'}\n${user.userId}`).digest('hex');
+      if (expectedScope && scope !== expectedScope) {
+        clearAccountBinding();
+        return null;
+      }
       if (activeAccount?.scope !== scope) { clearAccountResources(); cacheContext = randomUUID(); }
       clearOfflineExpiry();
       activeAccount = { scope, user, verifiedAt: Date.now() };
       localStore.meta('account:' + backendOrigin, activeAccount);
       return { user, offline: false };
     } catch {
-      if (generation !== accountGeneration) return null;
+      if (!current()) return undefined;
       const saved = localStore.meta('account:' + backendOrigin);
       if (!saved || !Number.isFinite(saved.verifiedAt)
         || Date.now() >= saved.verifiedAt + SESSION_MAX_AGE_MS
@@ -140,7 +164,23 @@ async function bindCacheAccount() {
       return { user: saved.user, offline: true };
     }
   })();
-  try { return await binding; } finally { binding = undefined; }
+  try { return await job.result; } finally { if (binding === job) binding = undefined; }
+}
+
+async function checkAccountConnectivity(context, offlineHint, urgent) {
+  requireCache(context);
+  if (binding?.context === context) return binding.result;
+  const offline = offlineDeadline !== undefined;
+  const now = Date.now();
+  const last = lastConnectivityProbe;
+  const sameHint = last?.context === context && last.offlineHint === offlineHint;
+  const needsProbe = urgent || offlineHint !== offline
+    || (offline ? !last || now - last.at >= CONNECTIVITY_PROBE_INTERVAL_MS
+      : now - activeAccount.verifiedAt >= ONLINE_RECHECK_INTERVAL_MS);
+  if (!needsProbe) return { user: activeAccount.user, offline };
+  if (sameHint && now - last.at < 1500 && (!urgent || last.urgent)) return undefined;
+  lastConnectivityProbe = { context, offlineHint, urgent, at: now };
+  return bindCacheAccount(context);
 }
 
 function requireCache(context) {
@@ -496,7 +536,7 @@ app.whenReady().then(async () => {
     } catch { return !signal?.aborted && cacheContext === context && cached ? `data:${cached.mime};base64,${cached.base64}` : null; }
   }, { viewer: true });
   handle('cache:bind-account', () => bindCacheAccount());
-  handle('cache:context', async () => { if (!activeAccount) await bindCacheAccount(); return cacheContext ?? null; }, { viewer: true });
+  handle('cache:context', () => cacheContext ?? null, { viewer: true });
   handle('cache:logout', async () => {
     clearAccountBinding();
     const cookies = require('electron').session.defaultSession.cookies;
@@ -593,7 +633,17 @@ app.whenReady().then(async () => {
     }
     localStore.draft(activeAccount.scope, key, [...delivered].slice(-500));
   }
-  handle('reminders:check', (_event, context, offline) => { requireCache(context); remindersOffline = offline === true; checkReminders(); });
+  const updateReminderConnectivity = (result) => {
+    if (result) { remindersOffline = result.offline; checkReminders(); }
+    return result;
+  };
+  handle('reminders:check', async (_event, context, offline) =>
+    updateReminderConnectivity(await checkAccountConnectivity(context, offline === true, false)));
+  handle('cache:connectivity', async (_event, userId, loginName, offline, urgent) => {
+    const user = activeAccount?.user;
+    if (!user || !cacheContext || String(user.userId) !== userId || user.loginName !== loginName) return null;
+    return updateReminderConnectivity(await checkAccountConnectivity(cacheContext, offline === true, urgent === true));
+  });
   reminderTimer = setInterval(checkReminders, 30000); reminderTimer.unref();
   handle('desktop:download', (event, rawUrl, metadata) => {
     const url = new URL(rawUrl, mainWindow.webContents.getURL());
