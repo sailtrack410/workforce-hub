@@ -1,0 +1,96 @@
+name: Desktop candidate
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/desktop-candidate.yml'
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: '待验收的本仓可信提交（完整 SHA；留空使用所选分支）'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: darwin-arm64
+            script: desktop:pack
+          - runner: windows-2022
+            target: win32-x64
+            script: desktop:pack:win
+    env:
+      CANDIDATE_SHA: ${{ inputs.commit || github.sha }}
+      TARGET: ${{ matrix.target }}
+      PACK_SCRIPT: ${{ matrix.script }}
+    steps:
+      - name: Check candidate SHA
+        shell: bash
+        run: '[[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test and package the checked-out commit
+        working-directory: hub-web
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          # npm 默认在 Windows 上用 cmd；包脚本使用 POSIX 引号和通配符。
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export npm_config_script_shell="$(cygpath -w /bin/bash)"
+          fi
+          npm ci --no-audit --no-fund
+          npm test
+          npm run "$PACK_SCRIPT"
+      - name: Verify package entries and archive
+        working-directory: hub-web
+        shell: bash
+        run: |
+          bundle="desktop-dist/workforce-$TARGET"
+          out="$PWD/../outputs/desktop-candidate"
+          archive="workforce-$TARGET-$CANDIDATE_SHA.zip"
+          mkdir -p "$out"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            app="$bundle/workforce.app"
+            test -x "$app/Contents/MacOS/workforce"
+            asar="$app/Contents/Resources/app.asar"
+          else
+            test -s "$bundle/workforce.exe"
+            asar="$bundle/resources/app.asar"
+          fi
+          node --input-type=module - "$asar" <<'JS'
+          import { statFile } from '@electron/asar';
+          import { existsSync } from 'node:fs';
+          const entries = ['electron/main.cjs', 'electron/preload.cjs', 'dist/index.html'];
+          if (existsSync('image-viewer.html')) entries.push('dist/image-viewer.html');
+          for (const file of entries) {
+            if (!statFile(process.argv[2], file).size) throw Error(`包内缺失或为空：${file}`);
+          }
+          JS
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            ditto -c -k --keepParent "$app" "$out/$archive"
+            (cd "$out" && shasum -a 256 "$archive" > "$archive.sha256")
+          else
+            (cd desktop-dist && 7z a -tzip "$out/$archive" "workforce-$TARGET")
+            (cd "$out" && sha256sum "$archive" > "$archive.sha256")
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workforce-${{ matrix.target }}-${{ env.CANDIDATE_SHA }}-${{ github.run_attempt }}
+          path: outputs/desktop-candidate/
+          if-no-files-found: error
+          retention-days: 14
