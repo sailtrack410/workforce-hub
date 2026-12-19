@@ -1,12 +1,29 @@
 # Workforce Hub — 智能人事协同平台
 
-面向中小企业的私有化部署人事协同平台：**Spring Boot 模块化单体 + Vue3 双前端**，将 Agent（预审、RAG 问答、主动提醒）深度嵌入考勤、假期、审批、组织、消息等业务链路。
+**简体中文** | [English](README.en.md)
+
+[![Java](https://img.shields.io/badge/Java-17-orange)](https://www.oracle.com/java/)
+[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.x-6DB33F)](https://spring.io/projects/spring-boot)
+[![Vue](https://img.shields.io/badge/Vue-3-4FC08D)](https://vuejs.org/)
+[![AI Agent](https://img.shields.io/badge/AI-Agent-8B5CF6)](#核心亮点)
+[![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE.md)
+
+> **中文**：面向中小企业的私有化部署智能人事协同平台 —— Spring Boot 模块化单体 + Vue3 前端，将 AI Agent（审批预审、RAG 知识问答、主动提醒）深度嵌入考勤、假期、审批、组织、消息等业务链路。
+>
+> **English**: A self-hosted HR & collaboration platform for SMBs — Spring Boot 3 modular monolith + Vue 3 frontends, embedding AI Agents (approval pre-check, RAG Q&A, proactive reminders) into attendance, leave, approvals, org and IM workflows.
 
 区别于只做信息记录的传统 HR 系统，这里的 Agent 不是单一的聊天机器人，而是**模型配置 + Prompt 模板 + 工具绑定 + 知识库绑定 + 触发器 + 权限审计**的组合平台：
 
 - **审批预审**：Agent 作为审批流节点，硬规则违规自动驳回，低置信度转人工复核
 - **RAG 知识问答**：会话中 @Agent，按授权空间检索知识库并结合上下文回答
 - **主动提醒**：异常打卡、审批超时等关键节点定时推送通知
+
+## 核心亮点
+
+- **Agent 平台化**：模型、提示词、工具、知识库、触发器独立配置，支持多 Agent 与三线裁剪权限
+- **审批流驱动**：Flowable 引擎承载请假 / 调休 / 加班 / 离职等全流程
+- **模块化单体**：代码层面保持单体简单性，运行层面通过 `api` / `worker` 角色分离部署
+- **完整私有化**：Nginx + Spring Boot + MySQL + PostgreSQL(pgvector) + Redis + MinIO 一键编排
 
 ## 功能模块
 
@@ -84,9 +101,4 @@ cp .env.example .env                # 后端启动时自动读取根目录 .env
 
 ## 许可证
 
-本项目基于 [PolyForm Noncommercial 1.0.0](LICENSE.md) 许可证开源：
-
-- ✅ 个人学习、课程作业、毕业设计、研究与非营利用途——可自由使用、修改、分发
-- ❌ 商业使用（包括公司内部生产经营使用、销售、集成到商业产品）——需另行获得作者授权
-
-选择该许可证的原因：它专为"可自由分享、禁止商用"的软件场景设计，条款比通用创作共用（CC BY-NC）协议更适合源代码。
+本项目基于 [MIT License](LICENSE.md) 开源，可自由使用、修改、分发（包括商业用途），只需保留版权声明与许可声明。
