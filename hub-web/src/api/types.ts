@@ -246,6 +246,8 @@ export interface DownloadTicketResponse {
   downloadUrl?: string;
   url?: string;
 }
+/** 图片取用档位：缩略图 / 预览图 / 原图 */
+export type ImageVariant = 'THUMB' | 'PREVIEW' | 'ORIGINAL';
 
 /* ---------- 考勤 ---------- */
 export interface AttendanceDailyResultResponse {

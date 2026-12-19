@@ -25,6 +25,16 @@ it('消息在线分页失败不使用普通 GET 快照冒充实时响应', async
   expect(cacheGet).not.toHaveBeenCalled();
 });
 
+it('消息图片取用按档位申请下载票据，未指定档位时保持原请求体', async () => {
+  const fetcher = mockFetch('{"ticketNo":"DL1","downloadUrl":"/api/employee/im/attachments/download/DL1"}');
+  await imApi.createMessageAttachmentDownloadTicket('1', '2', '3', 'INLINE', 'THUMB');
+  expect(JSON.parse(fetcher.mock.calls[0][1]!.body as string)).toEqual({ downloadType: 'INLINE', imageVariant: 'THUMB' });
+  await imApi.createMessageAttachmentDownloadTicket('1', '2', '3', 'INLINE', 'PREVIEW');
+  expect(JSON.parse(fetcher.mock.calls[1][1]!.body as string)).toEqual({ downloadType: 'INLINE', imageVariant: 'PREVIEW' });
+  await imApi.createMessageAttachmentDownloadTicket('1', '2', '3');
+  expect(JSON.parse(fetcher.mock.calls[2][1]!.body as string)).toEqual({ downloadType: 'INLINE' });
+});
+
 it('文件夹和父文件夹的裸数字响应保留完整精度，并原样发送目录查询与新建请求', async () => {
   const fetcher = mockFetch('{"folderId":9007199254740993,"parentFolderId":9007199254740995}');
   const folder = await fileApi.createFolder({ parentFolderId: '9007199254740995', folderName: '文件夹' });

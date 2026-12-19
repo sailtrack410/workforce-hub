@@ -96,7 +96,7 @@ it('补拉中途失败保留原消息与补拉游标，重试能够重新取得�
   await im.loadMessages('9');
   expect(im.messagesByConversation['9']).toEqual([message(1)]);
   expect(im.syncedMessageSeq['9']).toBe(1);
-  expect(im.messageErrors['9']).toEqual({ message: 'offline', history: false });
+  expect(im.messageErrors['9']).toEqual({ message: 'offline', history: false, retryable: true });
   expect(desktop.replaceMessages).not.toHaveBeenCalled(); expect(desktop.saveDraft).not.toHaveBeenCalled();
   vi.mocked(imApi.messages).mockResolvedValueOnce(page(202, 301)).mockResolvedValueOnce(page(102, 201))
     .mockResolvedValueOnce(page(2, 101)).mockResolvedValueOnce([message(1)]);
