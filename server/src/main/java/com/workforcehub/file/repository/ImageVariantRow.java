@@ -1,5 +1,7 @@
 package com.workforcehub.file.repository;
 
+import java.time.LocalDateTime;
+
 /**
  * 文件对象的原图信息与图片派生版本（缩略图 / 预览图）信息。
  */
@@ -14,5 +16,6 @@ public record ImageVariantRow(
     String imageVariantStatus,
     String thumbObjectKey,
     String previewObjectKey,
-    Long previewFileSize
+    Long previewFileSize,
+    LocalDateTime updatedAt
 ) {}

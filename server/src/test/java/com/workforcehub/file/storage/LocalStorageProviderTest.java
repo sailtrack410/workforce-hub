@@ -46,4 +46,11 @@ class LocalStorageProviderTest {
 
         assertEquals(1L, provider.loadObject(LocalStorageProvider.DEFAULT_BUCKET, "a.bin").size());
     }
+    @Test
+    void confirmedMissingObjectHasExplicitType() {
+        LocalStorageProvider provider = new LocalStorageProvider(tempDir.toString());
+        StorageObjectMissingException error = assertThrows(StorageObjectMissingException.class,
+            () -> provider.loadObject(LocalStorageProvider.DEFAULT_BUCKET, "not-present.png"));
+        assertEquals(404, error.getHttpStatus().value());
+    }
 }

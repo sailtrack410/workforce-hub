@@ -268,6 +268,9 @@ async function previewDuration() {
     showToast(error instanceof Error ? error.message : '时长计算失败');
   }
 }
+function toApiDateTime(value: string) {
+  return (value.replace('T', ' ') + ':00').slice(0, 19);
+}
 async function submitCreate() {
   if (submitting.value) return;
   submitting.value = true;
@@ -278,8 +281,8 @@ async function submitCreate() {
       }
       await workflowApi.submitLeaveRequest({
         leaveTypeId: leaveTypeId.value,
-        startAt: leaveStart.value,
-        endAt: leaveEnd.value,
+        startAt: toApiDateTime(leaveStart.value),
+        endAt: toApiDateTime(leaveEnd.value),
         durationMinutes: leaveDuration.value,
         reason: leaveReason.value.trim(),
       });
@@ -290,7 +293,7 @@ async function submitCreate() {
       await workflowApi.submitClockCorrectionRequest({
         targetDate: ccTargetDate.value,
         missingPunchType: ccPunchType.value,
-        expectedPunchAt: ccExpectedAt.value,
+        expectedPunchAt: toApiDateTime(ccExpectedAt.value),
         reason: ccReason.value.trim(),
       });
     } else {
