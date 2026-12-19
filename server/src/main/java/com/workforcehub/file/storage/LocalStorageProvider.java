@@ -7,6 +7,7 @@ import org.springframework.stereotype.Component;
 
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.LocalDateTime;
@@ -77,11 +78,10 @@ public class LocalStorageProvider implements StorageProvider {
     @Override
     public StorageObjectResource loadObject(String bucketName, String objectKey) {
         Path path = objectPath(objectKey);
-        if (!Files.exists(path)) {
-            throw new BizException(404, "文件对象不存在");
-        }
         try {
             return new StorageObjectResource(new FileSystemResource(path), Files.size(path));
+        } catch (NoSuchFileException e) {
+            throw new StorageObjectMissingException();
         } catch (Exception e) {
             throw new BizException(500, "文件服务异常，请稍后重试");
         }

@@ -1,9 +1,11 @@
 // hub-web IM WebSocket：原生实现，心跳 + 指数退避重连
-import { computed } from 'vue';
+import { computed, watch } from 'vue';
 import { useImStore } from '@/stores/im';
 import { useSessionStore } from '@/stores/session';
 import type { ImMessageResponse } from '@/api/types';
 import { prefetchMessageImageThumbs } from '@/services/imImage';
+
+const CATCH_UP_DELAYS = [1000, 2500, 5000];
 
 interface SocketEvent {
   eventType?: string;
@@ -25,7 +27,10 @@ export function useImSocket(options: {
   let socket: WebSocket | null = null;
   let reconnectTimer: number | undefined;
   let heartbeatTimer: number | undefined;
+  let catchUpTimer: number | undefined;
+  let catchUp: AbortController | undefined;
   let attempts = 0;
+  watch(() => session.user, stopCatchUp, { flush: 'sync' });
 
   function url() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -69,6 +74,13 @@ export function useImSocket(options: {
     }
   }
 
+  function stopCatchUp() {
+    catchUp?.abort();
+    catchUp = undefined;
+    if (catchUpTimer !== undefined) window.clearTimeout(catchUpTimer);
+    catchUpTimer = undefined;
+  }
+
   function connect() {
     if (!session.isAuthenticated || socket) return;
     const user = session.user;
@@ -78,7 +90,22 @@ export function useImSocket(options: {
       if (socket !== next || session.user !== user) { next.close(); return; }
       im.socketConnected = true;
       attempts = 0;
-      void im.syncMessagesAfterReconnect().catch(() => undefined);
+      stopCatchUp();
+      const controller = new AbortController();
+      catchUp = controller;
+      const current = () => !controller.signal.aborted && socket === next && next.readyState === WebSocket.OPEN && session.user === user && session.isAuthenticated;
+      async function sync(ids?: string[], attempt = 0) {
+        if (!current()) return;
+        const failed = await im.syncMessagesAfterReconnect(controller.signal, ids).catch(() => []);
+        if (!current()) return;
+        if (failed.length && attempt < CATCH_UP_DELAYS.length) {
+          catchUpTimer = window.setTimeout(() => {
+            catchUpTimer = undefined;
+            void sync(failed, attempt + 1);
+          }, CATCH_UP_DELAYS[attempt]);
+        } else stopCatchUp();
+      }
+      void sync();
       if (heartbeatTimer) window.clearInterval(heartbeatTimer);
       heartbeatTimer = window.setInterval(() => {
         if (next.readyState === WebSocket.OPEN) next.send('PING');
@@ -88,6 +115,7 @@ export function useImSocket(options: {
     next.onclose = () => {
       if (socket !== next) return;
       socket = null;
+      stopCatchUp();
       im.socketConnected = false;
       if (heartbeatTimer) {
         window.clearInterval(heartbeatTimer);
@@ -99,6 +127,7 @@ export function useImSocket(options: {
   }
 
   function close() {
+    stopCatchUp();
     if (reconnectTimer) {
       window.clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
