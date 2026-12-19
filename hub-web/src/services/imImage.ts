@@ -8,6 +8,7 @@ export interface ImImageRef {
   attachmentRefId: EntityId;
 }
 
+/** 缓存键按档位区分，三档互不覆盖；原图沿用旧键以复用历史缓存。 */
 export function imImageCacheKey(ref: ImImageRef, variant?: ImageVariant) {
   const base = `im:${ref.conversationId}:${ref.messageId}:${String(ref.attachmentRefId)}`;
   return variant && variant !== 'ORIGINAL' ? `${base}:${variant}` : base;
@@ -29,4 +30,20 @@ export async function fetchImImageUrl(ref: ImImageRef, variant?: ImageVariant) {
   const loaded = await localMedia(key, remote).catch(() => null);
   // 桌面缓存尝试可能已用掉单次票据，不能把同一地址交给图片元素。
   return loaded || requestImAttachmentUrl(ref, variant);
+}
+
+/** 收到图片消息时预取缩略图写入本机缓存，查看窗口打开时可直接读本地缩略图 */
+export function prefetchMessageImageThumbs(message: {
+  conversationId: EntityId;
+  messageId: EntityId;
+  attachments?: Array<{ attachmentRefId: EntityId; mimeType?: string | null }> | null;
+}) {
+  for (const attachment of message.attachments ?? []) {
+    if (!attachment.mimeType?.startsWith('image/')) continue;
+    void fetchImImageUrl({
+      conversationId: message.conversationId,
+      messageId: message.messageId,
+      attachmentRefId: attachment.attachmentRefId,
+    }, 'THUMB').catch(() => undefined);
+  }
 }

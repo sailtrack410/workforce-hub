@@ -3,6 +3,7 @@ import { computed, watch } from 'vue';
 import { useImStore } from '@/stores/im';
 import { useSessionStore } from '@/stores/session';
 import type { ImMessageResponse } from '@/api/types';
+import { prefetchMessageImageThumbs } from '@/services/imImage';
 
 const CATCH_UP_DELAYS = [1000, 2500, 5000];
 
@@ -60,6 +61,7 @@ export function useImSocket(options: {
     if (isMessagePayload(event.payload)) {
       im.upsertMessage(event.payload);
       im.receivedMessage = event.payload;
+      prefetchMessageImageThumbs(event.payload);
       if (event.eventType === 'IM_MESSAGE_CREATED' || event.eventType === 'IM_AGENT_MESSAGE_CREATED') options.onCreated?.(event.payload);
       if (event.conversationId !== undefined && event.conversationId !== null) {
         options.onMessage(String(event.conversationId));

@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { clampPan, clampZoom, fitScale, formatFileSize, orientedSize, zoomPanAt } from './imageViewer';
+import { clampPan, clampZoom, fitScale, formatFileSize, normalizeDragRect, orientedSize, zoomPanAt } from './imageViewer';
 
 it('旋转 90°/270° 宽高互换，适应窗口比例不超过 1', () => {
   expect(orientedSize(400, 300, 90)).toEqual({ width: 300, height: 400 });
@@ -25,7 +25,8 @@ it('以光标为锚点缩放后光标下的图像点保持不动', () => {
   expect(next.y + 2 * imagePoint.y).toBeCloseTo(cursor.y);
 });
 
-it('文件体积按字节数格式化', () => {
+it('拖拽矩形归一化与文件体积格式化', () => {
+  expect(normalizeDragRect(100, 80, 20, 10)).toEqual({ x: 20, y: 10, width: 80, height: 70 });
   expect(formatFileSize(3355443)).toBe('3.2MB');
   expect(formatFileSize(880000)).toBe('859.4KB');
   expect(formatFileSize(0)).toBe('');

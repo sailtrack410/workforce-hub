@@ -1,6 +1,8 @@
 export interface Point { x: number; y: number }
 export interface Size { width: number; height: number }
 
+export interface Rect { x: number; y: number; width: number; height: number }
+
 /** 图片查看窗口的数据项：只传标识与展示名，不在窗口之间传输图片内容 */
 export interface ImageViewerItem {
   messageId: string;
@@ -57,5 +59,14 @@ export function zoomPanAt(pan: Point, oldScale: number, newScale: number, cursor
   return {
     x: pan.x + (cursorX - pan.x) * (1 - ratio),
     y: pan.y + (cursorY - pan.y) * (1 - ratio),
+  };
+}
+
+export function normalizeDragRect(x1: number, y1: number, x2: number, y2: number): Rect {
+  return {
+    x: Math.min(x1, x2),
+    y: Math.min(y1, y2),
+    width: Math.abs(x2 - x1),
+    height: Math.abs(y2 - y1),
   };
 }

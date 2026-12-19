@@ -10,7 +10,7 @@ import { useRoute } from 'vue-router';
 import HubShell from '@/components/shell/HubShell.vue';
 
 const route = useRoute();
-const bare = computed(() => route.name === 'login' || route.name === 'register');
+const bare = computed(() => !route.name || ['login', 'register'].includes(String(route.name)));
 </script>
 
 <template>
