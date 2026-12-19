@@ -84,6 +84,7 @@ function makeIm(conversations: any[] = [], activeConversationId = '') {
   });
   im.selectConversation = vi.fn((id: string) => { im.activeConversationId = String(id); });
   im.loadConversations = vi.fn(async () => undefined);
+  im.ensureConversationsLoaded = vi.fn(() => im.loadConversations());
   im.loadMessages = vi.fn(async () => undefined);
   im.loadDetail = vi.fn(async () => null);
   im.markRead = vi.fn(async () => undefined);
@@ -109,6 +110,7 @@ beforeEach(() => {
   fixture.router.push.mockResolvedValue(undefined);
   fixture.router.replace.mockResolvedValue(undefined);
   fixture.im = makeIm();
+  fixture.session.user = { userId: '1', displayName: 'self' };
   fixture.session.initialized = true;
   fixture.session.isAuthenticated = true;
 });
@@ -212,6 +214,76 @@ describe('消息页按目标用户打开私聊', () => {
     expect(imApi.startPrivateConversation).toHaveBeenCalledOnce();
     expect(fixture.im.selectConversation).toHaveBeenCalledOnce();
     expect(fixture.router.replace).toHaveBeenCalledOnce();
+  });
+
+  it('相同目标重复点击在完成前后都不重复创建会话', async () => {
+    vi.mocked(imApi.startPrivateConversation).mockResolvedValue(convBExisting as any);
+    const view = mountMessages({ targetUserId: USER_B, conversations: [convA, convBExisting], activeConversationId: 'conv-a' });
+    await vi.waitFor(() => expect(fixture.router.replace).toHaveBeenCalledWith({
+      name: 'messages-detail', params: { conversationId: 'conv-b-existing' },
+    }));
+    await view.openPrivateConversation(USER_B);
+    vi.mocked(imApi.startPrivateConversation).mockResolvedValue(convBExisting as any);
+    await view.openPrivateConversation(USER_B);
+    await flush();
+    expect(vi.mocked(imApi.startPrivateConversation).mock.calls).toEqual([[USER_B], [USER_B], [USER_B]]);
+    expect(fixture.im.conversations.filter((item: any) => item.conversationId === 'conv-b-existing')).toHaveLength(1);
+    expect(fixture.im.activeConversationId).toBe('conv-b-existing');
+  });
+
+  it('超长字符串用户 ID 从通讯录到创建接口保持完整字符串', async () => {
+    const longId = '90071992547409931234567890123456789012345678901234567890';
+    const contacts = setupContacts();
+    contacts.sendMessage({ userId: longId, realName: '超长ID同事' });
+    expect(fixture.router.push).toHaveBeenCalledWith({
+      path: '/messages', query: { targetUserId: longId },
+    });
+    vi.mocked(imApi.startPrivateConversation).mockResolvedValue(convBNew as any);
+    mountMessages({ targetUserId: longId });
+    await vi.waitFor(() => expect(fixture.router.replace).toHaveBeenCalledWith({
+      name: 'messages-detail', params: { conversationId: 'conv-b-new' },
+    }));
+    expect(imApi.startPrivateConversation).toHaveBeenCalledWith(longId);
+    expect(fixture.router.push.mock.calls[0][0].query.targetUserId).toBe(longId);
+  });
+
+  it('初始化等待期间指定目标时禁止默认恢复抢占', async () => {
+    let finishList!: (conversations: any[]) => void;
+    let finishPrivate!: (value: any) => void;
+    vi.mocked(imApi.startPrivateConversation).mockImplementationOnce(() => new Promise((resolve) => { finishPrivate = resolve; }) as any);
+    fixture.route = reactive({ params: {}, query: {} });
+    fixture.im = makeIm([], '');
+    fixture.im.loadConversations = vi.fn(() => new Promise<void>((resolve) => {
+      finishList = (items) => { fixture.im.conversations = items; resolve(); };
+    }));
+    setupMessages();
+    fixture.route.query.targetUserId = USER_C;
+    await flush();
+    expect(imApi.startPrivateConversation).toHaveBeenCalledWith(USER_C);
+    finishList([convA]);
+    await flush();
+    expect(fixture.im.selectConversation).not.toHaveBeenCalledWith('conv-a');
+    expect(fixture.router.replace).not.toHaveBeenCalledWith({
+      name: 'messages-detail', params: { conversationId: 'conv-a' },
+    });
+    finishPrivate(convC);
+    await vi.waitFor(() => expect(fixture.router.replace).toHaveBeenCalledWith({
+      name: 'messages-detail', params: { conversationId: 'conv-c' },
+    }));
+    expect(fixture.im.selectConversation).toHaveBeenCalledWith('conv-c');
+  });
+
+  it('账号切换后旧私聊响应不写入新账号', async () => {
+    let finish!: (value: any) => void;
+    vi.mocked(imApi.startPrivateConversation).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }) as any);
+    mountMessages({ targetUserId: USER_C });
+    await vi.waitFor(() => expect(imApi.startPrivateConversation).toHaveBeenCalledWith(USER_C));
+    fixture.session.user = { userId: '2', displayName: 'other' };
+    finish(convC);
+    await flush();
+    expect(fixture.im.upsertConversation).not.toHaveBeenCalled();
+    expect(fixture.im.selectConversation).not.toHaveBeenCalled();
+    expect(fixture.router.replace).not.toHaveBeenCalled();
   });
 
   it('创建接口失败时提示错误、不误选旧会话，并可重试成功', async () => {

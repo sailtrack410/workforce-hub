@@ -126,6 +126,60 @@ it('清空记录会使尚未完成的历史请求失效', async () => {
   expect(desktop.saveDraft).toHaveBeenCalledWith('scope', 'im-synced-seq:9', null);
 });
 
+it('旧会话列表迟到不能覆盖新建私聊，正常刷新仍可移除失效会话', async () => {
+  const im = useImStore();
+  let finishOld!: (list: any[]) => void;
+  vi.mocked(imApi.conversations).mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }) as any);
+  const loading = im.loadConversations();
+  const created = { conversationId: '104', conversationType: 'PRIVATE', title: '同事丙', unreadCount: 0 } as any;
+  const conv101 = { conversationId: '101', conversationType: 'PRIVATE', title: '同事甲', unreadCount: 0 } as any;
+  const conv102 = { conversationId: '102', conversationType: 'PRIVATE', title: '同事乙', unreadCount: 0 } as any;
+  im.upsertConversation(created);
+  finishOld([conv101, conv102]);
+  await loading;
+  expect(im.conversations.map((item: any) => String(item.conversationId))).toEqual(['104', '101', '102']);
+
+  vi.mocked(imApi.conversations).mockResolvedValueOnce([conv101] as any);
+  await im.loadConversations();
+  expect(im.conversations.map((item: any) => String(item.conversationId))).toEqual(['101']);
+});
+
+it('两个会话列表请求乱序返回时只采用最后一次请求', async () => {
+  const im = useImStore();
+  let finishOld!: (list: any[]) => void;
+  let finishNew!: (list: any[]) => void;
+  vi.mocked(imApi.conversations)
+    .mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }) as any)
+    .mockImplementationOnce(() => new Promise((resolve) => { finishNew = resolve; }) as any);
+  const oldLoading = im.loadConversations();
+  const newLoading = im.loadConversations();
+  const fresh = { conversationId: 'fresh', conversationType: 'PRIVATE', title: '新列表', unreadCount: 0 } as any;
+  finishNew([fresh]);
+  await newLoading;
+  finishOld([{ conversationId: 'old', conversationType: 'PRIVATE', title: '旧列表', unreadCount: 0 }]);
+  await oldLoading;
+  expect(im.conversations.map((item: any) => String(item.conversationId))).toEqual(['fresh']);
+});
+
+it('账号切换后旧会话列表请求不能污染新账号，正常刷新移除已失效会话', async () => {
+  const im = useImStore();
+  let finishOld!: (list: any[]) => void;
+  vi.mocked(imApi.conversations).mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }) as any);
+  const oldLoading = im.loadConversations();
+  session.user = { userId: 'new-account', loginName: 'new', displayName: 'new' };
+  im.$reset();
+  const fresh = { conversationId: 'new-1', conversationType: 'PRIVATE', title: '新账号会话', unreadCount: 0 } as any;
+  vi.mocked(imApi.conversations).mockResolvedValueOnce([fresh] as any);
+  await im.loadConversations();
+  finishOld([{ conversationId: 'old-1', conversationType: 'PRIVATE', title: '旧账号会话', unreadCount: 0 }]);
+  await oldLoading;
+  expect(im.conversations.map((item: any) => String(item.conversationId))).toEqual(['new-1']);
+
+  vi.mocked(imApi.conversations).mockResolvedValueOnce([] as any);
+  await im.loadConversations();
+  expect(im.conversations).toEqual([]);
+});
+
 it('重连优先补齐当前会话，然后补齐已打开的其他有效会话', async () => {
   const im = useImStore(); im.activeConversationId = '9'; im.messagesByConversation['10'] = [message(1, { conversationId: '10' })];
   im.messagesByConversation['removed'] = [];
