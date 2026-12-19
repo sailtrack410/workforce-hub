@@ -79,7 +79,7 @@ public class FileObjectRepository {
                    image_width, image_height,
                    thumb_object_key, thumb_file_size,
                    preview_object_key, preview_file_size,
-                   image_variant_status
+                   image_variant_status, updated_at
             FROM sys_file_object
             WHERE id = ? AND is_deleted = 0
             """,
@@ -93,7 +93,8 @@ public class FileObjectRepository {
                 rs.getObject("image_variant_status") == null ? null : rs.getString("image_variant_status"),
                 rs.getString("thumb_object_key"),
                 rs.getString("preview_object_key"),
-                rs.getObject("preview_file_size") == null ? null : rs.getLong("preview_file_size")
+                rs.getObject("preview_file_size") == null ? null : rs.getLong("preview_file_size"),
+                rs.getObject("updated_at", java.time.LocalDateTime.class)
             ),
             fileObjectId
         );
@@ -102,10 +103,19 @@ public class FileObjectRepository {
 
     public void markImageVariantStatus(Long fileObjectId, String status) {
         jdbcTemplate.update(
-            "UPDATE sys_file_object SET image_variant_status = ? WHERE id = ? AND (image_variant_status IS NULL OR image_variant_status = 'FAILED')",
+            "UPDATE sys_file_object SET image_variant_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND (image_variant_status IS NULL OR image_variant_status = 'FAILED')",
             status,
             fileObjectId
         );
+    }
+
+    public boolean markReadyVariantMissing(ImageVariantRow observed, boolean thumb, String key) {
+        String column = thumb ? "thumb_object_key" : "preview_object_key";
+        return jdbcTemplate.update("""
+            UPDATE sys_file_object SET image_variant_status = 'FAILED', updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND is_deleted = 0 AND image_variant_status = 'READY'
+              AND updated_at <=> ? AND %s = ?
+            """.formatted(column), observed.id(), observed.updatedAt(), key) == 1;
     }
 
     public void saveImageVariants(Long fileObjectId,

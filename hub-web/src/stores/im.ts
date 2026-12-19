@@ -1,5 +1,6 @@
 // hub-web IM store：会话与消息数据层
 import { defineStore } from 'pinia';
+import { watch } from 'vue';
 import { imApi } from '@/api';
 import type {
   EntityId,
@@ -78,7 +79,7 @@ export const useImStore = defineStore('hw-im', {
     loadingConversations: {} as Record<string, boolean>,
     loadingHistory: {} as Record<string, boolean>,
     hasMoreMessages: {} as Record<string, boolean>,
-    messageErrors: {} as Record<string, { message: string; history: boolean } | undefined>,
+    messageErrors: {} as Record<string, { message: string; history: boolean; retryable?: boolean } | undefined>,
     syncedMessageSeq: {} as Record<string, number>,
     refreshRequested: {} as Record<string, boolean>,
     historyRevision: {} as Record<string, number>,
@@ -101,16 +102,32 @@ export const useImStore = defineStore('hw-im', {
         if (session.user === user && !this.activeConversationId) this.activeConversationId = active as string || '';
       }
     },
-    async syncMessagesAfterReconnect() {
-      const user = useSessionStore().user;
-      if (!user) return;
-      await this.loadConversations().catch(() => undefined);
-      if (useSessionStore().user !== user) return;
-      const ids = new Set([this.activeConversationId, ...Object.keys(this.messagesByConversation).filter(id => this.messagesByConversation[id].length)]);
-      for (const id of ids) {
-        if (useSessionStore().user !== user) return;
-        if (id) await this.loadMessages(id).catch(() => undefined);
+    async syncMessagesAfterReconnect(signal?: AbortSignal, ids?: string[]) {
+      const session = useSessionStore(), user = session.user;
+      const current = () => Boolean(user) && session.user === user && !signal?.aborted;
+      if (!current()) return [];
+      if (!ids) await this.loadConversations().catch(() => undefined);
+      if (!current()) return [];
+      const pending = new Set(ids ?? [this.activeConversationId, ...Object.keys(this.messagesByConversation).filter(id => this.messagesByConversation[id].length)]);
+      const failed: string[] = [];
+      for (const id of pending) {
+        if (!current()) return [];
+        if (!id) continue;
+        const busy = () => Boolean(this.loadingConversations[id] || this.loadingHistory[id]);
+        // 重连可能撞上进行中的加载，先等它完成；期间断开就不再发出补拉。
+        const waitForRefresh = () => new Promise<void>(resolve => {
+          if (!current() || !busy()) { resolve(); return; }
+          const finish = () => { stop(); signal?.removeEventListener('abort', finish); resolve(); };
+          const stop = watch(() => current() && busy(), loading => { if (!loading) finish(); }, { flush: 'post' });
+          signal?.addEventListener('abort', finish, { once: true });
+        });
+        await waitForRefresh();
+        if (!current() || (ids && !this.messageErrors[id]?.retryable)) continue;
+        await this.loadMessages(id).catch(() => undefined);
+        await waitForRefresh();
+        if (current() && this.messageErrors[id]?.retryable) failed.push(id);
       }
+      return failed;
     },
     async loadMessages(conversationId: EntityId): Promise<void> {
       const key = String(conversationId);
@@ -168,7 +185,8 @@ export const useImStore = defineStore('hw-im', {
         if (current()) this.syncedMessageSeq[key] = topSeq;
       } catch (error) {
         if (!current()) return;
-        this.messageErrors[key] = { message: error instanceof Error ? error.message : '消息同步失败', history: false };
+        const retryable = error instanceof TypeError || error instanceof ApiError && [502, 503, 504].includes(error.status ?? 0);
+        this.messageErrors[key] = { message: error instanceof Error ? error.message : '消息同步失败', history: false, retryable };
         if (!this.messagesByConversation[key]?.length) throw error;
       } finally {
         if (this.loadingConversations === loading) loading[key] = false;

@@ -97,6 +97,21 @@ class ModuleLeaveWorkflowIntegrationTest extends WorkflowFlowableIntegrationTest
         seedLeaveAccount(leaveTypeId, 960);
 
         LeaveApprovalScenario scenario = submitLeaveRequest(employeeSession, leaveTypeId);
+        String requestId = Long.toString(scenario.requestId());
+        mockMvc.perform(get("/api/employee/workflow/requests").cookie(employeeSession))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.list[0].requestId").value(requestId))
+            .andExpect(jsonPath("$.data.list[0].requestNo").value(scenario.requestNo()));
+
+        mockMvc.perform(get("/api/employee/workflow/todos").cookie(managerSession))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data[0].requestId").value(requestId))
+            .andExpect(jsonPath("$.data[0].taskId").value(scenario.managerTask().getId()));
+        mockMvc.perform(get("/api/employee/workflow/requests/{requestId}", requestId).cookie(managerSession))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.requestId").value(requestId))
+            .andExpect(jsonPath("$.data.requestNo").value(scenario.requestNo()));
+
         assertEquals(480, availableMinutes(leaveTypeId));
         assertEquals(480, frozenMinutes(leaveTypeId));
         assertEquals(1L, leaveWorkflowTxnCount(leaveTypeId, "FREEZE"));
@@ -482,6 +497,7 @@ class ModuleLeaveWorkflowIntegrationTest extends WorkflowFlowableIntegrationTest
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.code").value(0))
             .andExpect(jsonPath("$.data.status").value("IN_APPROVAL"))
+            .andExpect(jsonPath("$.data.requestNo").isNotEmpty())
             .andReturn();
 
         JsonNode submitData = data(submitResult);
@@ -496,7 +512,7 @@ class ModuleLeaveWorkflowIntegrationTest extends WorkflowFlowableIntegrationTest
             .taskAssignee(String.valueOf(MANAGER_USER_ID))
             .singleResult();
         assertNotNull(managerTask, "直属上级应收到 Flowable 审批任务");
-        return new LeaveApprovalScenario(requestId, processInstanceId, managerTask);
+        return new LeaveApprovalScenario(requestId, submitData.get("requestNo").asText(), processInstanceId, managerTask);
     }
 
     private void approveManagerTask(Cookie managerSession, String taskId) throws Exception {
@@ -800,6 +816,7 @@ class ModuleLeaveWorkflowIntegrationTest extends WorkflowFlowableIntegrationTest
 
     private record LeaveApprovalScenario(
         long requestId,
+        String requestNo,
         String processInstanceId,
         Task managerTask
     ) {
