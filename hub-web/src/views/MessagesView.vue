@@ -271,7 +271,9 @@ const filteredConversations = computed(() => {
 
 /* ---------- 消息流滚动 ---------- */
 const messageStream = ref<HTMLElement | null>(null);
+const messageContent = ref<HTMLElement | null>(null);
 const awayFromLatest = ref(false);
+let pinnedTop: number | null = null;
 async function loadOlderMessages() {
   const id = activeId.value, el = messageStream.value;
   if (!id || !el || im.loadingConversations[id] || im.loadingHistory[id]) return;
@@ -295,60 +297,83 @@ async function retryMessageLoad() {
   if (im.messageErrors[activeId.value]?.history) await loadOlderMessages();
   else await syncConversation(activeId.value);
 }
-function updateLatestVisibility() {
+function followsLatest(el: HTMLElement) {
+  return pinnedTop !== null && el.scrollTop >= pinnedTop;
+}
+function updateLatestVisibility(event?: Event) {
   const el = messageStream.value;
-  awayFromLatest.value = Boolean(el && el.scrollHeight - el.scrollTop - el.clientHeight > 120);
+  if (!el) return;
+  // 程序滚到底部的 scroll 事件可能晚于图片增高，只有向上滚动才解除跟随。
+  if (event && (event.target !== el || followsLatest(el))) return;
+  const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+  pinnedTop = gap <= 2 ? el.scrollTop : null;
+  awayFromLatest.value = gap > 120;
 }
 function scrollToLatest() {
   scrollToBottom();
   awayFromLatest.value = false;
 }
 function scrollToBottom() {
+  const el = messageStream.value;
   void nextTick(() => requestAnimationFrame(() => {
-    const el = messageStream.value;
-    if (el) {
+    if (el && el === messageStream.value) {
       el.scrollTop = el.scrollHeight;
-      awayFromLatest.value = false;
+      updateLatestVisibility();
     }
   }));
 }
 function saveScrollPosition() {
   const el = messageStream.value;
-  if (!activeId.value || !el) return;
+  const id = el?.dataset.conversationId;
+  if (!id || !el || !el.querySelector('[data-message-id]')) return;
   const streamTop = el.getBoundingClientRect().top;
   const anchor = [...el.querySelectorAll<HTMLElement>('[data-message-id]')]
     .find((item) => item.getBoundingClientRect().bottom > streamTop);
-  saveMessageScroll(activeId.value, {
+  saveMessageScroll(id, {
     top: el.scrollTop,
     messageId: anchor?.dataset.messageId ?? '',
     offset: anchor ? anchor.getBoundingClientRect().top - streamTop : 0,
-    atBottom: el.scrollHeight - el.scrollTop - el.clientHeight <= 2,
+    atBottom: followsLatest(el) || el.scrollHeight - el.scrollTop - el.clientHeight <= 2,
   });
 }
 function applyScrollPosition(el: HTMLElement, id: string) {
   const saved = getMessageScroll(id);
-  if (!saved || saved.atBottom) {
+  const anchor = saved && !saved.atBottom && saved.messageId
+    ? [...el.querySelectorAll<HTMLElement>('[data-message-id]')].find(item => item.dataset.messageId === saved.messageId)
+    : null;
+  if (!saved || !anchor) {
     // 明确离开前位于底部时始终跟随最新内容，不用旧像素位置恢复。
     el.scrollTop = el.scrollHeight;
   } else {
-    el.scrollTop = saved.top;
     // 图片等异步内容改变高度后，用原消息锚点修正，保持视口内容不变。
-    const anchor = [...el.querySelectorAll<HTMLElement>('[data-message-id]')]
-      .find((item) => item.dataset.messageId === saved.messageId);
-    if (anchor) {
-      const offset = anchor.getBoundingClientRect().top - el.getBoundingClientRect().top;
-      el.scrollTop += offset - saved.offset;
-    }
+    const offset = anchor.getBoundingClientRect().top - el.getBoundingClientRect().top;
+    el.scrollTop += offset - saved.offset;
   }
   updateLatestVisibility();
 }
-async function restoreScrollPosition(id: string, el: HTMLElement | null) {
-  await loadMessageScroll(id).catch(() => undefined);
+watch([messageStream, () => activeMessages.value.length > 0], ([el, hasMessages], _, onCleanup) => {
+  const id = el?.dataset.conversationId;
+  if (!id || !el || !hasMessages || !messageContent.value) {
+    pinnedTop = null;
+    awayFromLatest.value = false;
+    return;
+  }
   // 不使用 requestAnimationFrame：窗口被遮挡时帧回调可能暂停，恢复会静默丢失。
-  if (!el || el.dataset.scrollRestored === 'true') return;
-  el.dataset.scrollRestored = 'true';
-  void nextTick(() => applyScrollPosition(el, id));
-}
+  applyScrollPosition(el, id);
+  if (!getMessageScroll(id)) {
+    void loadMessageScroll(id).then(() => {
+      if (messageStream.value === el && followsLatest(el) && getMessageScroll(id)) applyScrollPosition(el, id);
+    }).catch(() => undefined);
+  }
+  const observer = new ResizeObserver(() => {
+    if (messageStream.value !== el) return;
+    if (followsLatest(el)) el.scrollTop = el.scrollHeight;
+    updateLatestVisibility();
+  });
+  observer.observe(el);
+  observer.observe(messageContent.value);
+  onCleanup(() => observer.disconnect());
+}, { flush: 'post' });
 
 /* ---------- 头像 ---------- */
 function conversationAvatar(c: ImConversationSummaryResponse) {
@@ -1084,20 +1109,27 @@ function noticeTime(isoText: string) {
 /* ---------- 生命周期 ---------- */
 onBeforeRouteLeave(saveScrollPosition);
 
-onMounted(async () => {
+onMounted(() => {
   const savedWidth = Number(readListPreference('hw-conversation-width'));
   if (savedWidth >= 240 && savedWidth <= 360) listWidth.value = savedWidth;
+});
+
+watch(() => session.initialized, async (ready, _, onCleanup) => {
   // 父应用壳可能在恢复会话；等待本次初始化收敛，不重复发起请求。
-  if (!session.initialized) await session.loadCurrentUser();
+  if (!ready) return;
   if (!session.isAuthenticated) {
     listLoading.value = false;
     void router.replace({ name: 'login' });
     return;
   }
-  await Promise.allSettled([im.loadConversations(), session.loadOrgProfile()]);
+  const openingId = activeId.value;
+  let cancelled = false;
+  onCleanup(() => { cancelled = true; });
+  void session.loadOrgProfile().catch(() => undefined);
+  const refresh = im.loadConversations().catch(() => undefined);
+  if (!im.conversations.length) await refresh;
   listLoading.value = false;
-  if (activeId.value) im.selectConversation(activeId.value);
-  if (activeId.value) await restoreDraft(activeId.value);
+  if (cancelled || openingId !== activeId.value) return;
   const restoredId = resolveConversationId(
     activeId.value,
     im.activeConversationId,
@@ -1109,17 +1141,19 @@ onMounted(async () => {
     if (!route.params.conversationId) {
       await router.replace({ name: 'messages-detail', params: { conversationId: restoredId } });
     } else {
+      await restoreDraft(restoredId);
+      if (cancelled || restoredId !== activeId.value) return;
       captureUnreadMark(restoredId);
       await syncConversation(restoredId);
-      restoreScrollPosition(restoredId, messageStream.value);
     }
   }
-});
+}, { immediate: true });
 
 watch(activeId, async (id) => {
   saveScrollPosition();
   if (id) im.selectConversation(id);
   await restoreDraft(id);
+  if (id !== activeId.value) return;
   quotedMessage.value = null;
   mentionPanelUserIds.value = new Set();
   mentionPanelOpen.value = false;
@@ -1130,7 +1164,6 @@ watch(activeId, async (id) => {
   if (id) {
     captureUnreadMark(id);
     await syncConversation(id);
-    restoreScrollPosition(id, messageStream.value);
   }
 });
 
@@ -1228,7 +1261,8 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="im-stream-wrap">
-      <div :key="activeId" ref="messageStream" class="im-stream" @scroll.passive="updateLatestVisibility">
+      <div :key="activeId" ref="messageStream" :data-conversation-id="activeId" class="im-stream" @scroll.passive="updateLatestVisibility">
+        <div ref="messageContent" style="display: flow-root">
         <div v-if="im.messageErrors[activeId]" class="im-history-control" role="status">
           <span>{{ im.messageErrors[activeId]?.history ? '历史消息加载失败' : '消息同步失败' }}</span>
           <button type="button" :disabled="im.loadingConversations[activeId] || im.loadingHistory[activeId]" @click="retryMessageLoad">重试</button>
@@ -1287,7 +1321,7 @@ onBeforeUnmount(() => {
         <HubEmpty v-else key="empty-stream" :title="recordKeyword ? `没有包含「${recordKeyword}」的消息` : '暂无消息，说点什么吧'" :icon="MessageSquare" />
         </TransitionGroup>
         <!-- 同步状态放在消息窗口内：加载中用骨架屏占位，离线/异常用一行轻提示 -->
-        <div v-if="syncVisible" class="im-stream-tail">
+        <div v-if="syncVisible && (!syncLoading || !activeMessages.length)" class="im-stream-tail">
           <div v-if="syncLoading" class="im-row group-start" aria-hidden="true">
             <span class="im-skeleton im-skeleton-avatar" />
             <span class="im-skeleton im-skeleton-bubble" style="width: 40%" />
@@ -1300,6 +1334,7 @@ onBeforeUnmount(() => {
               待同步 {{ localStatus.pending }}<template v-if="localStatus.conflicts"> · 需处理 {{ localStatus.conflicts }}</template>
             </button>
           </div>
+        </div>
         </div>
       </div>
       <Transition name="im-latest">
