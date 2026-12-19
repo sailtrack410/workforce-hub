@@ -11,5 +11,7 @@ if (window.workforceDesktop?.platform) {
 }
 
 void loadPreferences().catch(() => undefined).finally(() => {
-  createApp(App).use(createPinia()).use(router).mount('#app');
+  const app = createApp(App).use(createPinia()).use(router);
+  // 等首轮路由解析完成后再挂载：独立图片查看窗口等裸页不能先闪出主壳并触发登录跳转
+  void router.isReady().catch(() => undefined).finally(() => app.mount('#app'));
 });

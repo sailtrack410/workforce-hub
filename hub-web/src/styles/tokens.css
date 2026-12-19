@@ -79,6 +79,12 @@
   --hw-tile-gray: #5f6b7a;
 
   /* 独立图片查看窗口：不随主题切换的暗色窗口 */
+  --hw-viewer-paint-red: #ff453a;
+  --hw-viewer-paint-orange: #ff9f0a;
+  --hw-viewer-paint-green: #32d74b;
+  --hw-viewer-paint-blue: #0a84ff;
+  --hw-viewer-paint-white: #ffffff;
+  --hw-viewer-paint-black: #111111;
   --hw-viewer-bg: #14171c;
   --hw-viewer-bar: #1d222a;
   --hw-viewer-border: #2e3642;
