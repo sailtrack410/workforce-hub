@@ -15,6 +15,7 @@ public class ImConversationMemberResponse {
     private String memberType;
     private String memberTypeName;
     private String displayName;
+    private Long avatarAttachmentRefId;
     private String memberRole;
     private String memberRoleName;
     private String status;

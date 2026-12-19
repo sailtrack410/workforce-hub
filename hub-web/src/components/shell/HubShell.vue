@@ -279,7 +279,7 @@ onBeforeUnmount(() => {
               type="button" class="hw-account" :aria-label="`${displayName}的账户菜单`"
               :aria-expanded="accountOpen" @click.stop="accountOpen = !accountOpen"
             >
-              <HubAvatar :label="displayName" size="sm" />
+              <HubAvatar :label="displayName" :attachment-id="session.profile?.avatarAttachmentRefId" size="sm" />
               <span class="hw-nav-label">{{ displayName }}</span>
               <ChevronDown class="hw-nav-label" :size="14" />
             </button>

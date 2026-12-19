@@ -69,6 +69,7 @@ export interface ImConversationMemberResponse {
   memberType: string;
   memberTypeName?: string | null;
   displayName: string;
+  avatarAttachmentRefId?: EntityId | null;
   memberRole: string;
   memberRoleName?: string | null;
   status: string;
