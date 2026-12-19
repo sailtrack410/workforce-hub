@@ -376,12 +376,24 @@ watch([messageStream, () => activeMessages.value.length > 0], ([el, hasMessages]
 }, { flush: 'post' });
 
 /* ---------- 头像 ---------- */
-function conversationAvatar(c: ImConversationSummaryResponse) {
-  return '';
+const memberAvatars = computed(() => {
+  const avatars = new Map(session.contacts.map(c => [String(c.userId), c.avatarAttachmentRefId]));
+  for (const m of groupMembers.value) {
+    if (m.memberType === 'USER' && m.avatarAttachmentRefId !== undefined) {
+      avatars.set(String(m.memberId), m.avatarAttachmentRefId);
+    }
+  }
+  return avatars;
+});
+function memberAvatar(id: EntityId | null | undefined, type: string) {
+  if (type === 'AGENT') return activeKind.value === 'agent' ? activeConversation.value?.avatarFileId : null;
+  if (type !== 'USER' || id == null) return null;
+  if (String(id) === String(session.user?.userId)) return session.profile?.avatarAttachmentRefId;
+  if (activeKind.value === 'private' && activeConversation.value?.avatarFileId) return activeConversation.value.avatarFileId;
+  return memberAvatars.value.get(String(id));
 }
 function senderAvatar(m: MessageView) {
-  if (m.side === 'right') return '';
-  return '';
+  return memberAvatar(m.senderId, m.senderType);
 }
 
 /* ---------- 引用 ---------- */
@@ -1201,7 +1213,7 @@ onBeforeUnmount(() => {
         </template>
         <template v-else>
           <button v-for="c in filteredConversations" :key="String(c.conversationId)" type="button" class="im-conv" :class="{ active: String(c.conversationId) === activeId, pinned: c.pin }" @click="selectConversation(String(c.conversationId))">
-            <HubAvatar :label="c.title" :image="conversationAvatar(c)" size="md" :agent="kindOf(c) === 'agent'" />
+            <HubAvatar :label="c.title" :attachment-id="c.avatarFileId" size="md" :agent="kindOf(c) === 'agent'" />
             <span class="im-conv-copy">
               <span class="im-conv-top"><strong>{{ c.title }}</strong><time>{{ conversationTime(c.lastMessageAt) }}</time></span>
               <span class="im-conv-bottom"><small>{{ lastMessageText(c) }}<em v-if="c.memberCount" class="im-conv-count"> · {{ c.memberCount }}人</em></small><BellOff v-if="c.mute" :size="12" class="im-mute-icon" /><i v-if="c.unreadCount > 0" class="im-unread" :class="{ muted: c.mute }">{{ c.unreadCount > 99 ? '99+' : c.unreadCount }}</i></span>
@@ -1223,7 +1235,7 @@ onBeforeUnmount(() => {
     <section v-if="activeConversation" class="im-chat">
       <header class="im-chat-head">
         <div class="im-chat-title">
-          <HubAvatar :label="activeConversation.title" size="md" :agent="activeKind === 'agent'" />
+          <HubAvatar :label="activeConversation.title" :attachment-id="activeConversation.avatarFileId" size="md" :agent="activeKind === 'agent'" />
           <span><span class="im-chat-name"><h2>{{ activeTitle }}</h2><em v-if="activeKind === 'agent'">AI</em></span><small v-if="activeSubtitle">{{ activeSubtitle }}</small></span>
         </div>
         <div class="im-chat-actions">
@@ -1288,19 +1300,21 @@ onBeforeUnmount(() => {
               <ImKnowledgeCard
                 v-else-if="item.message.knowledgeCard"
                 :card="item.message.knowledgeCard"
+                :avatar-id="senderAvatar(item.message)"
                 :avatar-label="item.message.author"
                 @action="(a) => handleCardAction(a.label)"
               />
               <ImProcessCard
                 v-else-if="item.message.processCard"
                 :card="item.message.processCard"
+                :avatar-id="senderAvatar(item.message)"
                 :avatar-label="item.message.author"
                 @action="handleCardAction(item.message.processCard.actionLabel)"
               />
               <ImBubble
                 v-else
                 :message="item.message"
-                :avatar-url="senderAvatar(item.message)"
+                :avatar-id="senderAvatar(item.message)"
                 :show-avatar="item.head"
                 :quote="resolveQuote(item.message.quotedMessageId)"
                 :mention-names="allMentionNames"
@@ -1393,7 +1407,7 @@ onBeforeUnmount(() => {
                 v-for="m in mentionCandidates" :key="String(m.memberId)" type="button"
                 @click="insertMention(m)"
               >
-                <HubAvatar :label="m.displayName" size="xs" />
+                <HubAvatar :label="m.displayName" :attachment-id="memberAvatar(m.memberId, m.memberType)" size="xs" />
                 {{ m.displayName }}
               </button>
               <p v-if="!mentionCandidates.length" class="im-mention-empty">没有可提及的成员</p>
@@ -1416,7 +1430,7 @@ onBeforeUnmount(() => {
     <Transition name="im-detail">
     <aside v-if="activeConversation && detailOpen" class="im-detail">
       <div class="im-profile">
-        <HubAvatar :label="activeConversation.title" size="xl" :agent="activeKind === 'agent'" />
+        <HubAvatar :label="activeConversation.title" :attachment-id="activeConversation.avatarFileId" size="xl" :agent="activeKind === 'agent'" />
         <strong>{{ activeConversation.title }}</strong>
         <small v-if="activeSubtitle">{{ activeSubtitle }}</small>
       </div>
@@ -1446,7 +1460,7 @@ onBeforeUnmount(() => {
         <h4 class="im-group-title">成员</h4>
         <div class="im-members">
           <span v-for="m in groupMembers.slice(0, 9)" :key="String(m.memberId)" class="im-member" :title="m.displayName">
-            <HubAvatar :label="m.displayName" size="sm" :agent="m.memberType === 'AGENT'" />
+            <HubAvatar :label="m.displayName" :attachment-id="memberAvatar(m.memberId, m.memberType)" size="sm" :agent="m.memberType === 'AGENT'" />
           </span>
           <button v-if="groupMembers.length > 9" type="button" class="im-member-add" aria-label="查看全部成员" @click="allMembersOpen = true">
             <MoreHorizontal :size="14" :stroke-width="2" />
@@ -1577,7 +1591,7 @@ onBeforeUnmount(() => {
               class="im-member-row" :class="{ active: createTargetUserId === String(contact.userId) }"
               @click="createTargetUserId = String(contact.userId)"
             >
-              <HubAvatar :label="contact.name" size="sm" />
+              <HubAvatar :label="contact.name" :attachment-id="contact.avatarAttachmentRefId" size="sm" />
               <span><strong>{{ contact.remarkName || contact.name }}</strong><small>{{ contactSubtitle(contact) }}</small></span>
             </button>
           </div>
@@ -1594,7 +1608,7 @@ onBeforeUnmount(() => {
               class="im-member-row" :class="{ active: createMemberIds.has(String(contact.userId)) }"
               @click="createMemberIds = toggleId(createMemberIds, String(contact.userId))"
             >
-              <HubAvatar :label="contact.name" size="sm" />
+              <HubAvatar :label="contact.name" :attachment-id="contact.avatarAttachmentRefId" size="sm" />
               <span><strong>{{ contact.remarkName || contact.name }}</strong><small>{{ contactSubtitle(contact) }}</small></span>
             </button>
           </div>
@@ -1611,7 +1625,7 @@ onBeforeUnmount(() => {
               class="im-member-row" :class="{ active: createAgentId === String(agent.agentId) }"
               @click="createAgentId = String(agent.agentId)"
             >
-              <HubAvatar :label="agent.agentName" size="sm" agent />
+              <HubAvatar :label="agent.agentName" :attachment-id="agent.avatarAttachmentRefId" size="sm" agent />
               <span><strong>{{ agent.agentName }}</strong><small>{{ agent.agentTypeName || agent.agentType }}</small></span>
             </button>
             <p v-if="!agentSearching && !agentResults.length" class="im-dialog-note">暂无可用 AI 助手</p>
@@ -1653,7 +1667,7 @@ onBeforeUnmount(() => {
           <span class="im-field-label">当前成员（{{ groupMembers.length }}）</span>
           <div class="im-member-picker">
             <div v-for="m in groupMembers" :key="`member-${m.memberId}`" class="im-member-row static">
-              <HubAvatar :label="m.displayName" size="sm" :agent="m.memberType === 'AGENT'" />
+              <HubAvatar :label="m.displayName" :attachment-id="memberAvatar(m.memberId, m.memberType)" size="sm" :agent="m.memberType === 'AGENT'" />
               <span><strong>{{ m.displayName }}</strong><small>{{ m.memberTypeName || m.memberType }}</small></span>
             </div>
           </div>
@@ -1707,7 +1721,7 @@ onBeforeUnmount(() => {
             class="im-member-row" :class="{ active: addSelected.has(String(contact.userId)) }"
             @click="addSelected = toggleId(addSelected, String(contact.userId))"
           >
-            <HubAvatar :label="contact.name" size="sm" />
+            <HubAvatar :label="contact.name" :attachment-id="contact.avatarAttachmentRefId" size="sm" />
             <span><strong>{{ contact.remarkName || contact.name }}</strong><small>{{ contactSubtitle(contact) }}</small></span>
             <i class="im-check-circle" :class="{ on: addSelected.has(String(contact.userId)) }">
               <Check v-if="addSelected.has(String(contact.userId))" :size="12" :stroke-width="3" />
@@ -1753,7 +1767,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="im-member-picker im-member-picker-tall">
           <div v-for="m in removeCandidates" :key="`rm-${m.memberId}`" class="im-member-row static">
-            <HubAvatar :label="m.displayName" size="sm" :agent="m.memberType === 'AGENT'" />
+            <HubAvatar :label="m.displayName" :attachment-id="memberAvatar(m.memberId, m.memberType)" size="sm" :agent="m.memberType === 'AGENT'" />
             <span><strong>{{ m.displayName }}</strong><small>{{ m.memberTypeName || m.memberType }}</small></span>
             <button
               type="button" class="im-remove-mini"
@@ -1801,7 +1815,7 @@ onBeforeUnmount(() => {
         </header>
         <div class="im-member-picker">
           <div v-for="m in groupMembers" :key="`all-${m.memberId}`" class="im-member-row static">
-            <HubAvatar :label="m.displayName" size="sm" :agent="m.memberType === 'AGENT'" />
+            <HubAvatar :label="m.displayName" :attachment-id="memberAvatar(m.memberId, m.memberType)" size="sm" :agent="m.memberType === 'AGENT'" />
             <span>
               <strong>{{ m.displayName }}</strong>
               <small>{{ m.memberTypeName || (m.memberType === 'AGENT' ? 'AI 助手' : '成员') }}</small>
@@ -1959,7 +1973,7 @@ onBeforeUnmount(() => {
               class="im-member-row" :class="{ active: forwardConversationId === String(c.conversationId) }"
               @click="forwardConversationId = String(c.conversationId)"
             >
-              <HubAvatar :label="c.title" size="sm" :agent="kindOf(c) === 'agent'" />
+              <HubAvatar :label="c.title" :attachment-id="c.avatarFileId" size="sm" :agent="kindOf(c) === 'agent'" />
               <span><strong>{{ c.title }}</strong><small>{{ lastMessageText(c) }}</small></span>
               <Check v-if="forwardConversationId === String(c.conversationId)" :size="15" :stroke-width="2.5" class="im-check" />
             </button>

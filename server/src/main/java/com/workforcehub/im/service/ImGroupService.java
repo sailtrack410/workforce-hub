@@ -366,10 +366,7 @@ public class ImGroupService {
 
     List<ImConversationMemberResponse> listActiveConversationMemberResponses(Long conversationId,
                                                                              boolean includeAgentMembers) {
-        List<ImConversationMemberRow> rows = includeAgentMembers
-            ? imGroupRepository.listActiveMembers(conversationId)
-            : imGroupRepository.listActiveUserMembers(conversationId);
-        return rows.stream()
+        return imGroupRepository.listActiveMembers(conversationId, includeAgentMembers).stream()
             .map(this::toConversationMemberResponse)
             .toList();
     }
@@ -481,6 +478,7 @@ public class ImGroupService {
         response.setMemberType(row.memberType());
         response.setMemberTypeName(memberTypeName(row.memberType()));
         response.setDisplayName(row.displayName());
+        response.setAvatarAttachmentRefId(row.avatarAttachmentRefId());
         response.setMemberRole(row.memberRole());
         response.setMemberRoleName(memberRoleName(row.memberRole()));
         response.setStatus(row.status());

@@ -106,15 +106,18 @@ export const useSessionStore = defineStore('hw-session', {
     async loadOrgProfile() {
       if (!this.user) return;
       const user = this.user;
-      const [profile, manager, subordinates, colleagues, personalization] = await Promise.all([
-        orgApi.profile().catch(() => null),
+      const previous = this.profile;
+      const [manager, subordinates, colleagues, personalization] = await Promise.all([
         orgApi.manager().catch(() => null),
         orgApi.subordinates().catch(() => []),
         orgApi.colleagues().catch(() => []),
         orgApi.preferences().catch(() => null),
+        orgApi.profile().then(profile => {
+          // 头像独立于通讯录加载，较早的请求不能覆盖刚保存的资料。
+          if (this.user === user && this.profile === previous) this.profile = profile;
+        }).catch(() => undefined),
       ]);
       if (this.user !== user) return;
-      this.profile = profile;
       this.manager = manager;
       this.subordinates = subordinates;
       this.colleagues = colleagues;

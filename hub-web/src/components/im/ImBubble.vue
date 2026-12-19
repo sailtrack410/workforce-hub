@@ -10,13 +10,14 @@ import {
   Loader2, MoreHorizontal, Play, X, ZoomIn,
 } from 'lucide-vue-next';
 import HubAvatar from '../base/HubAvatar.vue';
-import type { ImageVariant, ImMessageAttachment } from '@/api/types';
+import type { EntityId, ImageVariant, ImMessageAttachment } from '@/api/types';
 import { isImageAttachment, isVideoAttachment, type MessageView } from '@/utils/message';
 import { fetchImImageUrl, type ImImageRef } from '@/services/imImage';
 import { formatFileSize as fileSize, type ImageViewerItem } from '@/utils/imageViewer';
 
 const props = withDefaults(defineProps<{
   message: MessageView;
+  avatarId?: EntityId | null;
   avatarUrl?: string;
   avatarLabel?: string;
   /** 分组续接的消息不重复渲染头像与姓名，左侧留等宽占位 */
@@ -243,6 +244,7 @@ function openMenu(event: MouseEvent) {
         v-if="showAvatar"
         :label="avatarLabel || (isRight ? '我' : message.author)"
         :image="avatarUrl"
+        :attachment-id="avatarId"
         size="sm"
         :agent="message.senderType === 'AGENT'"
       />
