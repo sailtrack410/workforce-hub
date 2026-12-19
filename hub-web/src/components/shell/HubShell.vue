@@ -105,17 +105,25 @@ function toggleTheme() {
 }
 function goto(path: string) {
   accountOpen.value = false;
+  const replacingTarget = Boolean(route.query?.targetUserId);
+  const destination = path === '/messages' && im.activeConversationId ? `/messages/${im.activeConversationId}` : path;
+  if (replacingTarget) {
+    if (route.fullPath !== destination) void router.replace(destination);
+    return;
+  }
   // 返回消息模块时恢复上次停留会话，而不是无参路由触发首项选择。
   if (path === '/messages' && im.activeConversationId) {
-    const target = `/messages/${im.activeConversationId}`;
-    if (route.path !== target) void router.push(target);
+    if (route.path !== destination) void router.push(destination);
     return;
   }
   if (route.path !== path) void router.push(path);
 }
 function globalSearch() {
   const keyword = searchKeyword.value.trim();
-  if (keyword) void router.push({ path: '/messages', query: { keyword } });
+  if (!keyword) return;
+  const location = { path: '/messages', query: { keyword } };
+  if (route.query?.targetUserId) void router.replace(location);
+  else void router.push(location);
 }
 function comingSoon(label: string) {
   accountOpen.value = false;
@@ -203,10 +211,14 @@ onMounted(async () => {
   }, { flush: 'sync' });
   checkConnectivity();
   window.addEventListener('workforce:sync-result', onSyncResult);
-  removeDesktopNavigation = window.workforceDesktop?.onNavigate((path) => { if (session.isAuthenticated) void router.push(path); });
+  removeDesktopNavigation = window.workforceDesktop?.onNavigate((path) => {
+    if (!session.isAuthenticated) return;
+    if (route.query?.targetUserId) void router.replace(path);
+    else void router.push(path);
+  });
   void desktopNotifications.poll();
   void session.loadOrgProfile();
-  void im.loadConversations().catch(() => undefined);
+  void im.ensureConversationsLoaded().catch(() => undefined);
   notificationApi.unreadCount().then((payload) => { notificationUnread.value = payload?.unreadCount ?? 0; }).catch(() => undefined);
   // 通知未读数轮询（30s），进入通知页后由页面自行刷新
   notificationTimer = window.setInterval(() => {

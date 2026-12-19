@@ -42,7 +42,13 @@ const { message: toastMessage, show: showToast } = useToast();
 
 /* ---------- 当前会话 ---------- */
 const listLoading = ref(true);
-const activeId = computed(() => String(route.params.conversationId ?? ''));
+// 首次列表失败后默认恢复未完成：保持到首次拿到有效列表再补一次，用户的显式操作会取消它。
+let defaultRestorePending = false;
+const targetUserId = computed(() => {
+  const value = route.query.targetUserId;
+  return typeof value === 'string' ? value.trim() : '';
+});
+const activeId = computed(() => targetUserId.value ? '' : String(route.params.conversationId ?? ''));
 
 /* 同步状态：放在消息窗口内，加载中用骨架屏占位，不在会话列表上方显示 */
 const syncVisible = computed(() => localStatus.offline || Boolean(localStatus.error) || localStatus.pending > 0);
@@ -115,9 +121,55 @@ async function syncConversation(id: string) {
 }
 
 function selectConversation(id: string) {
+  const replacingTarget = Boolean(targetUserId.value);
+  cancelPrivateLaunch();
+  defaultRestorePending = false;
   im.selectConversation(id);
-  if (id === activeId.value) return;
-  void router.push({ name: 'messages-detail', params: { conversationId: id } });
+  const location = { name: 'messages-detail', params: { conversationId: id } };
+  if (id === activeId.value) {
+    if (replacingTarget) void router.replace(location);
+    return;
+  }
+  if (replacingTarget) void router.replace(location);
+  else void router.push(location);
+}
+
+/* ---------- 通讯录发起私聊：按目标用户 ID 创建/复用会话 ---------- */
+let privateLaunchToken = 0;
+let activePrivateLaunch: { userId: string; promise: Promise<void> } | null = null;
+let suppressDefaultRestore = false;
+
+function cancelPrivateLaunch() {
+  privateLaunchToken += 1;
+  activePrivateLaunch = null;
+}
+
+async function openPrivateConversation(userId: string) {
+  const target = userId.trim();
+  if (!target) return;
+  suppressDefaultRestore = true;
+  if (activePrivateLaunch?.userId === target) return activePrivateLaunch.promise;
+  const token = ++privateLaunchToken;
+  const account = session.user;
+  const sameAccount = () => session.user === account && String(session.user?.userId ?? '') === String(account?.userId ?? '');
+  const promise = (async () => {
+    try {
+      const conversation = await imApi.startPrivateConversation(target);
+      if (token !== privateLaunchToken || targetUserId.value !== target || !sameAccount()) return;
+      const conversationId = String(conversation.conversationId);
+      im.upsertConversation(conversation);
+      im.selectConversation(conversationId);
+      await router.replace({ name: 'messages-detail', params: { conversationId } });
+    } catch (error) {
+      if (token !== privateLaunchToken || targetUserId.value !== target || !sameAccount()) return;
+      showToast(error instanceof Error ? error.message : '私聊创建失败');
+      if (targetUserId.value === target) await router.replace({ name: 'messages' });
+    } finally {
+      if (token === privateLaunchToken && activePrivateLaunch?.userId === target) activePrivateLaunch = null;
+    }
+  })();
+  activePrivateLaunch = { userId: target, promise };
+  return promise;
 }
 
 /* ---------- 实时 ---------- */
@@ -611,6 +663,8 @@ function toggleId(set: Set<string>, id: string) {
   return next;
 }
 function openCreate(mode: 'private' | 'group' | 'agent') {
+  if (route.fullPath === '/messages') suppressDefaultRestore = true;
+  defaultRestorePending = false;
   createMode.value = mode;
   createOpen.value = true;
   if (mode === 'agent' && !agentResults.value.length) void searchAgents();
@@ -1123,13 +1177,26 @@ watch(() => session.initialized, async (ready, _, onCleanup) => {
     return;
   }
   const openingId = activeId.value;
+  const openingTarget = targetUserId.value;
+  const activeBeforeLoad = im.activeConversationId;
   let cancelled = false;
   onCleanup(() => { cancelled = true; });
   void session.loadOrgProfile().catch(() => undefined);
-  const refresh = im.loadConversations().catch(() => undefined);
-  if (!im.conversations.length) await refresh;
+  if (openingTarget) {
+    listLoading.value = false;
+    await openPrivateConversation(openingTarget);
+    return;
+  }
+  const refresh = im.ensureConversationsLoaded().then(() => false, () => true);
+  const failed = im.conversations.length ? false : await refresh;
   listLoading.value = false;
   if (cancelled || openingId !== activeId.value) return;
+  const activeTarget = targetUserId.value;
+  if (activeTarget || suppressDefaultRestore) {
+    if (im.activeConversationId !== activeBeforeLoad) im.activeConversationId = activeBeforeLoad;
+    if (activeTarget) await openPrivateConversation(activeTarget);
+    return;
+  }
   const restoredId = resolveConversationId(
     activeId.value,
     im.activeConversationId,
@@ -1146,8 +1213,33 @@ watch(() => session.initialized, async (ready, _, onCleanup) => {
       captureUnreadMark(restoredId);
       await syncConversation(restoredId);
     }
+  } else if (failed && route.fullPath === '/messages') {
+    defaultRestorePending = true;
   }
 }, { immediate: true });
+
+watch(() => route.fullPath, (path) => {
+  // 离开无参 /messages（全局搜索、通知跳转等）即视为用户接管，不再补做默认恢复。
+  if (path !== '/messages') defaultRestorePending = false;
+});
+watch(() => im.conversations, async (_list, _previous, onCleanup) => {
+  if (!defaultRestorePending) return;
+  let cancelled = false;
+  onCleanup(() => { cancelled = true; });
+  // 列表先写入、上次会话随后才从草稿恢复：等这次写入收敛，再决定恢复到哪个会话。
+  await im.conversationListApplyQueue;
+  if (cancelled || !defaultRestorePending || suppressDefaultRestore || route.fullPath !== '/messages') return;
+  const restoredId = resolveConversationId('', im.activeConversationId, im.conversations.map((item) => String(item.conversationId)));
+  if (!restoredId) return;
+  defaultRestorePending = false;
+  im.selectConversation(restoredId);
+  await router.replace({ name: 'messages-detail', params: { conversationId: restoredId } });
+});
+
+watch(targetUserId, (value) => {
+  if (!value) { cancelPrivateLaunch(); return; }
+  if (session.initialized) void openPrivateConversation(value);
+});
 
 watch(activeId, async (id) => {
   saveScrollPosition();
@@ -1168,6 +1260,7 @@ watch(activeId, async (id) => {
 });
 
 onBeforeUnmount(() => {
+  cancelPrivateLaunch();
   saveScrollPosition();
   resizeCleanup?.();
 });

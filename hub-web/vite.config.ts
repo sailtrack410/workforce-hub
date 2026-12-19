@@ -26,4 +26,7 @@ export default defineConfig({
       '/__employee-local-upload': { target: 'http://localhost:8080', changeOrigin: true },
     },
   },
+  test: {
+    environmentMatchGlobs: [['**/*.integration.test.ts', './vitest-environment.ts']],
+  } as any,
 });

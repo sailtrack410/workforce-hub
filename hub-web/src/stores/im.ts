@@ -1,6 +1,6 @@
 // hub-web IM store：会话与消息数据层
 import { defineStore } from 'pinia';
-import { watch } from 'vue';
+import { markRaw, watch } from 'vue';
 import { imApi } from '@/api';
 import type {
   EntityId,
@@ -73,6 +73,12 @@ export const useImStore = defineStore('hw-im', {
     socketConnected: false,
     receivedMessage: null as ImMessageResponse | null,
     conversations: [] as ImConversationSummaryResponse[],
+    conversationListRequestSeq: 0,
+    conversationListAppliedSeq: 0,
+    conversationListPromise: null as Promise<void> | null,
+    conversationListApplyQueue: null as Promise<void> | null,
+    conversationMutationSeq: 0,
+    conversationLocalVersions: {} as Record<string, number>,
     messagesByConversation: {} as Record<string, ImMessageResponse[]>,
     detailsByConversation: {} as Record<string, ImConversationDetailResponse>,
     activeConversationId: '',
@@ -91,16 +97,56 @@ export const useImStore = defineStore('hw-im', {
       try { localStorage.setItem('hw-active-conversation', this.activeConversationId); } catch { /* 隐私模式不阻断 */ }
       void currentContext().then(context => { if (context) return window.workforceDesktop?.saveDraft(context, 'active-conversation', this.activeConversationId); });
     },
+    ensureConversationsLoaded() {
+      if (this.conversationListPromise) return this.conversationListPromise;
+      const request = markRaw(this.loadConversations());
+      let promise!: Promise<void>;
+      promise = markRaw(request.finally(() => {
+        if (this.conversationListPromise === promise) this.conversationListPromise = null;
+      }));
+      this.conversationListPromise = promise;
+      return promise;
+    },
     async loadConversations() {
       const session = useSessionStore(), user = session.user;
+      const requestSeq = ++this.conversationListRequestSeq;
+      const mutationAtStart = this.conversationMutationSeq;
       const conversations = await imApi.conversations();
-      if (session.user !== user) return;
-      this.conversations = conversations;
-      const context = await currentContext();
-      if (context && !this.activeConversationId) {
-        const active = await window.workforceDesktop?.readDraft(context, 'active-conversation');
-        if (session.user === user && !this.activeConversationId) this.activeConversationId = active as string || '';
-      }
+      const sameAccount = () => session.user === user && String(session.user?.userId ?? '') === String(user?.userId ?? '');
+      if (!sameAccount()) return;
+      const previous = this.conversationListApplyQueue ?? Promise.resolve();
+      const apply = markRaw(previous.catch(() => undefined).then(async () => {
+        if (!sameAccount() || requestSeq <= this.conversationListAppliedSeq) return;
+        this.conversationListAppliedSeq = requestSeq;
+        if (mutationAtStart === this.conversationMutationSeq) {
+          this.conversations = conversations;
+        } else {
+          const currentById = new Map(this.conversations.map((item) => [String(item.conversationId), item]));
+          const incomingIds = new Set(conversations.map((item) => String(item.conversationId)));
+          const merged = conversations.map((item) => {
+            const key = String(item.conversationId);
+            return (this.conversationLocalVersions[key] ?? 0) > mutationAtStart && currentById.has(key)
+              ? currentById.get(key)! : item;
+          });
+          const preserved = this.conversations.filter((item) => {
+            const key = String(item.conversationId);
+            return !incomingIds.has(key) && (this.conversationLocalVersions[key] ?? 0) > mutationAtStart;
+          });
+          this.conversations = [...preserved, ...merged];
+        }
+        const presentIds = new Set(this.conversations.map((item) => String(item.conversationId)));
+        for (const key of Object.keys(this.conversationLocalVersions)) {
+          if (!presentIds.has(key)) delete this.conversationLocalVersions[key];
+        }
+        const context = await currentContext();
+        if (!sameAccount()) return;
+        if (context && !this.activeConversationId) {
+          const active = await window.workforceDesktop?.readDraft(context, 'active-conversation');
+          if (sameAccount() && requestSeq === this.conversationListAppliedSeq && !this.activeConversationId) this.activeConversationId = active as string || '';
+        }
+      }));
+      this.conversationListApplyQueue = markRaw(apply.catch(() => undefined));
+      await apply;
     },
     async syncMessagesAfterReconnect(signal?: AbortSignal, ids?: string[]) {
       const session = useSessionStore(), user = session.user;
@@ -319,10 +365,18 @@ export const useImStore = defineStore('hw-im', {
         const result = await durableRequest<ImConversationSummaryResponse>({ id: `read-${conversationId}-${lastSeq}`, method: 'POST', path: `/api/employee/im/conversations/${conversationId}/read-position`, body: { lastReadSeq: lastSeq } });
         const updated = result.value;
         const index = this.conversations.findIndex((c) => String(c.conversationId) === String(conversationId));
-        if (index >= 0 && updated) this.conversations[index] = updated;
+        if (index >= 0 && updated) {
+          this.conversations[index] = updated;
+          this.markConversationChanged(conversationId);
+        }
       } catch { /* 已读回写失败不阻断 */ }
     },
+    markConversationChanged(conversationId: EntityId) {
+      this.conversationMutationSeq += 1;
+      this.conversationLocalVersions[String(conversationId)] = this.conversationMutationSeq;
+    },
     upsertConversation(conversation: ImConversationSummaryResponse) {
+      this.markConversationChanged(conversation.conversationId);
       const index = this.conversations.findIndex(
         (c) => String(c.conversationId) === String(conversation.conversationId));
       if (index >= 0) this.conversations[index] = conversation;
