@@ -115,9 +115,48 @@ async function syncConversation(id: string) {
 }
 
 function selectConversation(id: string) {
+  cancelPrivateLaunch();
   im.selectConversation(id);
   if (id === activeId.value) return;
   void router.push({ name: 'messages-detail', params: { conversationId: id } });
+}
+
+/* ---------- 通讯录发起私聊：按目标用户 ID 创建/复用会话 ---------- */
+const targetUserId = computed(() => {
+  const value = route.query.targetUserId;
+  return typeof value === 'string' ? value.trim() : '';
+});
+let privateLaunchToken = 0;
+let activePrivateLaunch: { userId: string; promise: Promise<void> } | null = null;
+
+function cancelPrivateLaunch() {
+  privateLaunchToken += 1;
+  activePrivateLaunch = null;
+}
+
+async function openPrivateConversation(userId: string) {
+  const target = userId.trim();
+  if (!target) return;
+  if (activePrivateLaunch?.userId === target) return activePrivateLaunch.promise;
+  const token = ++privateLaunchToken;
+  const promise = (async () => {
+    try {
+      const conversation = await imApi.startPrivateConversation(target);
+      if (token !== privateLaunchToken || targetUserId.value !== target) return;
+      const conversationId = String(conversation.conversationId);
+      im.upsertConversation(conversation);
+      im.selectConversation(conversationId);
+      await router.replace({ name: 'messages-detail', params: { conversationId } });
+    } catch (error) {
+      if (token !== privateLaunchToken || targetUserId.value !== target) return;
+      showToast(error instanceof Error ? error.message : '私聊创建失败');
+      if (route.query.targetUserId) await router.replace({ name: 'messages' });
+    } finally {
+      if (token === privateLaunchToken && activePrivateLaunch?.userId === target) activePrivateLaunch = null;
+    }
+  })();
+  activePrivateLaunch = { userId: target, promise };
+  return promise;
 }
 
 /* ---------- 实时 ---------- */
@@ -1123,9 +1162,15 @@ watch(() => session.initialized, async (ready, _, onCleanup) => {
     return;
   }
   const openingId = activeId.value;
+  const openingTarget = targetUserId.value;
   let cancelled = false;
   onCleanup(() => { cancelled = true; });
   void session.loadOrgProfile().catch(() => undefined);
+  if (openingTarget) {
+    listLoading.value = false;
+    await openPrivateConversation(openingTarget);
+    return;
+  }
   const refresh = im.loadConversations().catch(() => undefined);
   if (!im.conversations.length) await refresh;
   listLoading.value = false;
@@ -1149,6 +1194,11 @@ watch(() => session.initialized, async (ready, _, onCleanup) => {
   }
 }, { immediate: true });
 
+watch(targetUserId, (value) => {
+  if (!value) { cancelPrivateLaunch(); return; }
+  if (session.initialized) void openPrivateConversation(value);
+});
+
 watch(activeId, async (id) => {
   saveScrollPosition();
   if (id) im.selectConversation(id);
@@ -1168,6 +1218,7 @@ watch(activeId, async (id) => {
 });
 
 onBeforeUnmount(() => {
+  cancelPrivateLaunch();
   saveScrollPosition();
   resizeCleanup?.();
 });

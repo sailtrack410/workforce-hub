@@ -80,7 +80,8 @@ function openDetail(user: OrgUserSummaryResponse) {
   remarkDraft.value = '';
 }
 function sendMessage(user: OrgUserSummaryResponse) {
-  void router.push({ path: '/messages', query: { keyword: user.realName } });
+  // 传用户 ID 而不是姓名：消息页据此创建或复用对应私聊，避免误开同名/上次会话
+  void router.push({ path: '/messages', query: { targetUserId: String(user.userId) } });
 }
 async function saveRemark() {
   if (!detail.value) return;
