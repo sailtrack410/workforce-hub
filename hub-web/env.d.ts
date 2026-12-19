@@ -3,6 +3,8 @@
 interface WorkforceDesktopBridge {
   platform: string;
   bindCacheAccount(): Promise<{ user: import('./src/api/types').CurrentUserResponse; offline: boolean } | null>;
+  checkCacheConnectivity(userId: string, loginName: string, offline: boolean, urgent: boolean):
+    Promise<{ user: import('./src/api/types').CurrentUserResponse; offline: boolean } | null | undefined>;
   cacheContext(): Promise<string | null>;
   logoutCache(): Promise<void>;
   cacheGet(context: string, key: string): Promise<{ value: unknown; updatedAt: number } | null>;
@@ -44,6 +46,11 @@ interface WorkforceDesktopBridge {
   removeMessage(context: string, messageId: string): Promise<void>;
   clearMessages(context: string, conversationId: string): Promise<void>;
   writeLocalUpload(uploadPath: string, content: number[]): Promise<void>;
+  openImageViewer(payload: import('./src/utils/imageViewer').ImageViewerPayload): Promise<boolean>;
+  initialImageViewerData(): Promise<import('./src/utils/imageViewer').ImageViewerPayload | null>;
+  closeImageViewer(): Promise<void>;
+  saveOriginalImage(payload: { fileName: string; url: string }): Promise<{ saved: boolean; path?: string }>;
+  saveImage(payload: { fileName: string; dataUrl: string }): Promise<{ saved: boolean; path?: string }>;
 }
 
 interface Window {

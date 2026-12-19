@@ -92,6 +92,10 @@ export const useSessionStore = defineStore('hw-session', {
       localStatus.suspended = true;
       await authApi.logout().catch(() => undefined);
       await window.workforceDesktop?.logoutCache?.().catch(() => undefined);
+      this.clearLocalSession();
+    },
+    clearLocalSession() {
+      localStatus.suspended = true;
       useImStore().$reset();
       this.user = null;
       this.profile = null;

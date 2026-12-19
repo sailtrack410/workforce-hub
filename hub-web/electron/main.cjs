@@ -1,6 +1,7 @@
-const { app, BrowserWindow, ipcMain, shell, dialog, Notification, screen, Tray, Menu, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, Notification, screen, Tray, Menu, nativeImage, powerMonitor } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
+const { pipeline } = require('node:stream/promises');
 const { MessageStore } = require('./message-store.cjs');
 const { writeLocalUpload } = require('./local-upload.cjs');
 const { Preferences, isQuietTime, windowBounds, downloadPath } = require('./preferences.cjs');
@@ -22,6 +23,10 @@ const iconPath = path.join(__dirname, 'icons', 'workforce.png');
 
 let store;
 let mainWindow;
+let imageViewerWindow;
+let imageViewerData = null;
+let imageViewerRevision = 0;
+let imageViewerRequests;
 let preferences;
 let tray;
 let quitting = false;
@@ -43,48 +48,153 @@ let remindersOffline = false;
 const notifications = new Map();
 const notified = new Set();
 const downloadPaths = new Set();
-const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+let offlineDeadline;
+let offlineExpiryTimer;
+let lastConnectivityProbe;
+const CONNECTIVITY_PROBE_INTERVAL_MS = 30_000;
+const ONLINE_RECHECK_INTERVAL_MS = 5 * 60_000;
 
-async function bindCacheAccount() {
-  if (binding) return binding;
-  binding = (async () => {
-    const generation = accountGeneration;
+function closeImageViewer(destroy = true) {
+  imageViewerRevision++;
+  const viewer = imageViewerWindow;
+  imageViewerWindow = undefined;
+  imageViewerData = null;
+  imageViewerRequests?.abort();
+  imageViewerRequests = undefined;
+  if (destroy && viewer && !viewer.isDestroyed()) viewer.destroy();
+}
+
+function clearAccountResources() {
+  lastConnectivityProbe = undefined;
+  remindersOffline = false;
+  closeImageViewer();
+  downloads?.cancelAll();
+  pendingDownloads.clear();
+  for (const notification of notifications.values()) notification.close();
+  notifications.clear();
+  notified.clear();
+}
+
+function clearOfflineExpiry() {
+  clearTimeout(offlineExpiryTimer);
+  offlineExpiryTimer = undefined;
+  offlineDeadline = undefined;
+}
+
+function expireOfflineBinding() {
+  if (offlineDeadline === undefined || Date.now() < offlineDeadline) return false;
+  clearAccountBinding();
+  return true;
+}
+
+function scheduleOfflineExpiry(deadline) {
+  clearOfflineExpiry();
+  offlineDeadline = deadline;
+  const timer = setTimeout(() => {
+    if (offlineExpiryTimer !== timer) return;
+    if (!expireOfflineBinding()) scheduleOfflineExpiry(deadline);
+  }, Math.max(1, deadline - Date.now()));
+  offlineExpiryTimer = timer;
+}
+
+function clearAccountBinding() {
+  accountGeneration++;
+  binding?.controller.abort();
+  binding = undefined;
+  clearOfflineExpiry();
+  clearAccountResources();
+  activeAccount = undefined;
+  cacheContext = undefined;
+  localStore.meta('account:' + backendOrigin, null);
+}
+
+async function bindCacheAccount(context) {
+  const expectedScope = context === undefined ? undefined : requireCache(context);
+  if (binding) {
+    if (binding.context === context) return binding.result;
+    // 显式登录/启动可以盖过后台核验，但后台不能覆盖正在改变身份的操作。
+    if (context !== undefined) return undefined;
+    binding.controller.abort();
+  }
+  const job = { context, controller: new AbortController() };
+  binding = job;
+  const generation = accountGeneration;
+  const current = () => job === binding && generation === accountGeneration
+    && (context === undefined || context === cacheContext);
+  job.result = (async () => {
     try {
       const authOrigin = appServer?.origin || (mainWindow ? new URL(mainWindow.webContents.getURL()).origin : backendOrigin);
-      const response = await require('electron').session.defaultSession.fetch(authOrigin + '/api/employee/auth/me', { credentials: 'include', headers: { 'X-Workforce-Client': 'desktop' } });
+      const response = await require('electron').session.defaultSession.fetch(authOrigin + '/api/employee/auth/me', {
+        credentials: 'include', headers: { 'X-Workforce-Client': 'desktop' }, redirect: 'error',
+        signal: AbortSignal.any([job.controller.signal, AbortSignal.timeout(8000)]),
+      });
+      if (!current()) return undefined;
       if (response.status === 401 || response.status === 403) {
-        activeAccount = undefined; cacheContext = undefined; localStore.meta('account:' + backendOrigin, null); return null;
+        clearAccountBinding();
+        return null;
       }
       if (!response.ok) throw new Error('服务不可用');
       const envelope = JSON.parse((await response.text()).replace(/("userId"\s*:\s*)(\d{16,})/g, '$1"$2"'));
       const user = envelope.data;
       if (envelope.code !== 0 || user?.userId == null) throw new Error('会话无效');
-      if (generation !== accountGeneration) return null;
+      if (!current()) return undefined;
       const scope = createHash('sha256').update(`${backendOrigin}\n${user.tenantId ?? 'default'}\n${user.userId}`).digest('hex');
-      if (activeAccount?.scope !== scope) { downloads?.cancelAll(); pendingDownloads.clear(); cacheContext = randomUUID(); }
+      if (expectedScope && scope !== expectedScope) {
+        clearAccountBinding();
+        return null;
+      }
+      if (activeAccount?.scope !== scope) { clearAccountResources(); cacheContext = randomUUID(); }
+      clearOfflineExpiry();
       activeAccount = { scope, user, verifiedAt: Date.now() };
       localStore.meta('account:' + backendOrigin, activeAccount);
       return { user, offline: false };
     } catch {
-      if (generation !== accountGeneration) return null;
+      if (!current()) return undefined;
       const saved = localStore.meta('account:' + backendOrigin);
-      if (!saved || Date.now() - saved.verifiedAt > SESSION_MAX_AGE_SECONDS * 1000) return null;
-      if (activeAccount?.scope !== saved.scope) { downloads?.cancelAll(); pendingDownloads.clear(); cacheContext = randomUUID(); }
+      if (!saved || !Number.isFinite(saved.verifiedAt)
+        || Date.now() >= saved.verifiedAt + SESSION_MAX_AGE_MS
+        || (activeAccount && activeAccount.scope !== saved.scope)) {
+        clearAccountBinding();
+        return null;
+      }
+      if (activeAccount?.scope !== saved.scope) { clearAccountResources(); cacheContext = randomUUID(); }
       activeAccount = saved;
+      scheduleOfflineExpiry(saved.verifiedAt + SESSION_MAX_AGE_MS);
       return { user: saved.user, offline: true };
     }
   })();
-  try { return await binding; } finally { binding = undefined; }
+  try { return await job.result; } finally { if (binding === job) binding = undefined; }
+}
+
+async function checkAccountConnectivity(context, offlineHint, urgent) {
+  requireCache(context);
+  if (binding?.context === context) return binding.result;
+  const offline = offlineDeadline !== undefined;
+  const now = Date.now();
+  const last = lastConnectivityProbe;
+  const sameHint = last?.context === context && last.offlineHint === offlineHint;
+  const needsProbe = urgent || offlineHint !== offline
+    || (offline ? !last || now - last.at >= CONNECTIVITY_PROBE_INTERVAL_MS
+      : now - activeAccount.verifiedAt >= ONLINE_RECHECK_INTERVAL_MS);
+  if (!needsProbe) return { user: activeAccount.user, offline };
+  if (sameHint && now - last.at < 1500 && (!urgent || last.urgent)) return undefined;
+  lastConnectivityProbe = { context, offlineHint, urgent, at: now };
+  return bindCacheAccount(context);
 }
 
 function requireCache(context) {
+  expireOfflineBinding();
   if (!context || cacheContext !== context || !activeAccount) throw new Error('本地账号已切换，请重新加载');
   return activeAccount.scope;
 }
 
-function handle(channel, callback) {
+function handle(channel, callback, options = {}) {
   ipcMain.handle(channel, (event, ...args) => {
-    if (event.sender !== mainWindow?.webContents || event.senderFrame && event.senderFrame !== event.sender.mainFrame) throw new Error('调用来源无效');
+    const fromViewer = event.sender === imageViewerWindow?.webContents;
+    const allowed = options.viewerOnly ? fromViewer : event.sender === mainWindow?.webContents || (options.viewer === true && fromViewer);
+    if (!allowed || event.senderFrame && event.senderFrame !== event.sender.mainFrame) throw new Error('调用来源无效');
+    if (expireOfflineBinding() && fromViewer) throw new Error('调用来源无效');
     return callback(event, ...args);
   });
 }
@@ -187,6 +297,169 @@ async function createWindow() {
   await mainWindow.loadURL(appServer?.origin || process.env.HUB_WEB_URL || 'http://127.0.0.1:5174');
 }
 
+function normalizeImageViewerPayload(payload) {
+  if (!payload || typeof payload !== 'object') throw new Error('图片参数无效');
+  const conversationId = String(payload.conversationId ?? '');
+  if (!/^\d{1,20}$/.test(conversationId)) throw new Error('图片参数无效');
+  if (!Array.isArray(payload.images) || !payload.images.length || payload.images.length > 2000) throw new Error('图片参数无效');
+  const images = payload.images.map((item) => {
+    if (!item || typeof item !== 'object') throw new Error('图片参数无效');
+    const messageId = String(item.messageId ?? '');
+    const attachmentRefId = String(item.attachmentRefId ?? '');
+    if (!/^\d{1,20}$/.test(messageId) || !/^\d{1,20}$/.test(attachmentRefId)) throw new Error('图片参数无效');
+    const fileName = typeof item.fileName === 'string' && item.fileName.trim() && item.fileName.length <= 200 && !/[\u0000-\u001f]/.test(item.fileName)
+      ? item.fileName.trim() : '图片';
+    const normalized = { messageId, attachmentRefId, fileName };
+    if (Number.isSafeInteger(item.fileSize) && item.fileSize > 0) normalized.fileSize = item.fileSize;
+    return normalized;
+  });
+  const index = Number.isSafeInteger(payload.index) && payload.index >= 0 && payload.index < images.length ? payload.index : 0;
+  return { conversationId, index, images };
+}
+
+async function openImageViewer(payload) {
+  const normalized = normalizeImageViewerPayload(payload);
+  if (!activeAccount) await bindCacheAccount();
+  requireCache(cacheContext);
+  imageViewerData = normalized;
+  const revision = ++imageViewerRevision;
+  const url = new URL('/image-viewer.html', appServer?.origin || process.env.HUB_WEB_URL || 'http://127.0.0.1:5174').href;
+  if (imageViewerWindow && !imageViewerWindow.isDestroyed()) {
+    const viewer = imageViewerWindow;
+    try { await viewer.loadURL(url); }
+    catch (error) {
+      if (revision !== imageViewerRevision || viewer.isDestroyed()) return true;
+      throw error;
+    }
+    if (revision !== imageViewerRevision || viewer.isDestroyed()) return true;
+    if (viewer.isMinimized()) viewer.restore();
+    viewer.show();
+    viewer.focus();
+    return true;
+  }
+  const width = 960, height = 700;
+  const options = {
+    width, height, minWidth: 480, minHeight: 360,
+    title: '图片查看', icon: iconPath,
+    backgroundColor: '#14171c',
+    show: false,
+    // macOS 沿用系统红绿灯；Windows 用覆盖式原生窗口按钮；其他平台保留系统边框
+    ...(process.platform === 'darwin'
+      ? { titleBarStyle: 'hiddenInset' }
+      : process.platform === 'win32'
+        ? { titleBarStyle: 'hidden', titleBarOverlay: { color: '#14171c', symbolColor: '#e9edf2', height: 40 } }
+        : {}),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  };
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getNormalBounds() : null;
+  if (parent) {
+    const area = screen.getDisplayMatching(parent).workArea;
+    options.width = Math.min(width, area.width);
+    options.height = Math.min(height, area.height);
+    options.x = Math.max(area.x, Math.min(Math.round(parent.x + (parent.width - options.width) / 2), area.x + area.width - options.width));
+    options.y = Math.max(area.y, Math.min(Math.round(parent.y + (parent.height - options.height) / 2), area.y + area.height - options.height));
+  }
+  const viewer = new BrowserWindow(options);
+  imageViewerWindow = viewer;
+  imageViewerRequests = new AbortController();
+  viewer.once('ready-to-show', () => { if (!viewer.isDestroyed()) viewer.show(); });
+  viewer.on('closed', () => {
+    if (imageViewerWindow === viewer) closeImageViewer(false);
+  });
+  viewer.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  viewer.webContents.on('will-navigate', (event, target) => {
+    if (target !== url) event.preventDefault();
+  });
+  try { await viewer.loadURL(url); }
+  catch (error) {
+    if (revision !== imageViewerRevision || viewer.isDestroyed()) return true;
+    viewer.close();
+    throw error;
+  }
+  return true;
+}
+
+async function saveViewerImage(payload) {
+  const viewer = imageViewerWindow;
+  const signal = imageViewerRequests.signal;
+  const context = cacheContext;
+  requireCache(context);
+  if (!payload || typeof payload !== 'object') throw new Error('图片参数无效');
+  const match = typeof payload.dataUrl === 'string' && payload.dataUrl.length <= 90 * 1024 * 1024 && /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(payload.dataUrl);
+  if (!match) throw new Error('图片数据无效');
+  const bytes = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+  if (!bytes.length || bytes.length > 64 * 1024 * 1024) throw new Error('图片过大');
+  const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
+  const rawName = typeof payload.fileName === 'string' ? payload.fileName : '图片';
+  const base = rawName.replace(/\.[^.]{1,8}$/, '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim().slice(0, 80) || '图片';
+  const defaultDirectory = preferences.get().downloadDirectory;
+  fs.mkdirSync(defaultDirectory, { recursive: true });
+  const result = await dialog.showSaveDialog(viewer, {
+    title: '导出当前视图',
+    defaultPath: path.join(defaultDirectory, `${base}.${ext}`),
+    filters: [{ name: ext === 'png' ? 'PNG 图片' : ext === 'jpg' ? 'JPEG 图片' : 'WebP 图片', extensions: [ext] }],
+  });
+  if (result.canceled || !result.filePath) return { saved: false };
+  if (signal.aborted || viewer.isDestroyed()) return { saved: false };
+  requireCache(context);
+  const temporary = result.filePath + '.' + randomUUID() + '.part';
+  try {
+    await fs.promises.writeFile(temporary, bytes, { flag: 'wx', signal });
+    if (signal.aborted) return { saved: false };
+    requireCache(context);
+    await fs.promises.rename(temporary, result.filePath);
+    return { saved: true, path: result.filePath };
+  } finally {
+    await fs.promises.rm(temporary, { force: true });
+  }
+}
+
+async function saveViewerOriginal(payload) {
+  const viewer = imageViewerWindow;
+  const signal = imageViewerRequests.signal;
+  const context = cacheContext;
+  requireCache(context);
+  if (!payload || typeof payload.url !== 'string') throw new Error('图片地址无效');
+  const origin = new URL(mainWindow.webContents.getURL()).origin;
+  const url = new URL(payload.url, origin);
+  if (url.origin !== origin || url.search || url.hash || url.username || url.password
+    || !/^\/api\/employee\/im\/attachments\/download\/IMDL[0-9]{1,20}$/.test(url.pathname)) {
+    throw new Error('图片地址无效');
+  }
+  const name = typeof payload.fileName === 'string'
+    ? payload.fileName.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim().slice(0, 180) : '';
+  const dir = preferences.get().downloadDirectory;
+  fs.mkdirSync(dir, { recursive: true });
+  const result = await dialog.showSaveDialog(viewer, {
+    title: '保存原图',
+    defaultPath: path.join(dir, !name || name === '.' || name === '..' ? '原图' : name),
+  });
+  if (result.canceled || !result.filePath || viewer.isDestroyed()) return { saved: false };
+  requireCache(context);
+  const temporary = result.filePath + '.' + randomUUID() + '.part';
+  try {
+    const response = await require('electron').session.defaultSession.fetch(url.href, {
+      credentials: 'include', headers: { 'X-Workforce-Client': 'desktop' }, redirect: 'error', signal,
+    });
+    if (!response.ok || !response.body || !response.headers.get('content-type')?.startsWith('image/')) {
+      await response.body?.cancel();
+      throw new Error('原图下载失败，请重试');
+    }
+    await pipeline(response.body, fs.createWriteStream(temporary, { flags: 'wx' }), { signal });
+    if (signal.aborted || viewer.isDestroyed()) return { saved: false };
+    requireCache(context);
+    await fs.promises.rename(temporary, result.filePath);
+    return { saved: true, path: result.filePath };
+  } finally {
+    await fs.promises.rm(temporary, { force: true });
+  }
+}
+
 app.whenReady().then(async () => {
   if (process.platform === 'darwin') app.dock.setIcon(iconPath);
   preferences = new Preferences(path.join(app.getPath('userData'), 'preferences.json'), app.getPath('downloads'));
@@ -212,11 +485,17 @@ app.whenReady().then(async () => {
     else { const error = await shell.openPath(target); if (error) throw new Error('文件打开失败'); }
   });
   localStore = new LocalStore(path.join(app.getPath('userData'), 'local.sqlite'));
+  powerMonitor.on('resume', expireOfflineBinding);
   if (localStore.recovered) diagnostics.write('warn', 'local-database-recovered', '原文件已隔离保留');
   process.on?.('uncaughtExceptionMonitor', (error) => diagnostics.write('error', 'uncaught-exception', error.name));
   app.on('render-process-gone', (_event, _contents, details) => diagnostics.write('error', 'renderer-gone', details.reason));
   app.on('child-process-gone', (_event, details) => diagnostics.write('error', 'child-gone', details.reason));
-  handle('diagnostics:error', (_event, kind) => diagnostics.write('error', 'renderer-error', ['error', 'unhandledrejection'].includes(kind) ? kind : 'unknown'));
+  handle('diagnostics:error', (_event, kind) => diagnostics.write('error', 'renderer-error', ['error', 'unhandledrejection'].includes(kind) ? kind : 'unknown'), { viewer: true });
+  handle('image-viewer:open', (_event, payload) => openImageViewer(payload));
+  handle('image-viewer:initial', () => imageViewerData, { viewerOnly: true });
+  handle('image-viewer:close', () => closeImageViewer(), { viewerOnly: true });
+  handle('image-viewer:save-original', (_event, payload) => saveViewerOriginal(payload), { viewerOnly: true });
+  handle('image-viewer:save', (_event, payload) => saveViewerImage(payload), { viewerOnly: true });
   handle('diagnostics:export', async () => {
     const result = await dialog.showSaveDialog(mainWindow, { title: '导出诊断日志', defaultPath: path.join(app.getPath('downloads'), 'workforce-diagnostics.log') });
     if (!result.canceled && result.filePath) { diagnostics.export(result.filePath); return true; }
@@ -236,7 +515,8 @@ app.whenReady().then(async () => {
     diagnostics.write('info', 'cache-cleared');
   });
   handle('storage:open-downloads', async () => { fs.mkdirSync(preferences.get().downloadDirectory, { recursive: true }); return shell.openPath(preferences.get().downloadDirectory); });
-  handle('media:get', async (_event, context, key, rawUrl) => {
+  handle('media:get', async (event, context, key, rawUrl) => {
+    const signal = event.sender === imageViewerWindow?.webContents ? imageViewerRequests?.signal : undefined;
     const scope = requireCache(context);
     if (typeof key !== 'string' || key.length > 512) throw new Error('媒体标识无效');
     const cached = assets.get(scope, key);
@@ -244,7 +524,7 @@ app.whenReady().then(async () => {
     const url = new URL(rawUrl, mainWindow.webContents.getURL());
     if (!['http:', 'https:'].includes(url.protocol) || ![new URL(mainWindow.webContents.getURL()).origin, backendOrigin].includes(url.origin)) throw new Error('媒体地址无效');
     try {
-      const response = await require('electron').session.defaultSession.fetch(url.href, { headers: { 'X-Workforce-Client': 'desktop' }, redirect: 'error' });
+      const response = await require('electron').session.defaultSession.fetch(url.href, { headers: { 'X-Workforce-Client': 'desktop' }, redirect: 'error', signal });
       if ([401, 403, 404].includes(response.status)) { assets.remove(scope, key); return null; }
       if (!response.ok) throw new Error('媒体获取失败');
       if (Number(response.headers.get('content-length')) > 15 * 1024 * 1024) throw new Error('媒体过大');
@@ -253,15 +533,12 @@ app.whenReady().then(async () => {
       requireCache(context);
       const entry = assets.put(scope, key, Buffer.concat(chunks), response.headers.get('content-type')?.split(';')[0]);
       return `data:${entry.mime};base64,${entry.base64}`;
-    } catch { return cached ? `data:${cached.mime};base64,${cached.base64}` : null; }
-  });
+    } catch { return !signal?.aborted && cacheContext === context && cached ? `data:${cached.mime};base64,${cached.base64}` : null; }
+  }, { viewer: true });
   handle('cache:bind-account', () => bindCacheAccount());
-  handle('cache:context', async () => { if (!activeAccount) await bindCacheAccount(); return cacheContext ?? null; });
+  handle('cache:context', () => cacheContext ?? null, { viewer: true });
   handle('cache:logout', async () => {
-    accountGeneration++;
-    downloads.cancelAll(); pendingDownloads.clear();
-    activeAccount = undefined; cacheContext = undefined; localStore.meta('account:' + backendOrigin, null);
-    for (const n of notifications.values()) n.close(); notifications.clear(); notified.clear();
+    clearAccountBinding();
     const cookies = require('electron').session.defaultSession.cookies;
     for (const cookie of await cookies.get({ name: 'SESSION' })) {
       await cookies.remove(`${cookie.secure ? 'https' : 'http'}://${cookie.domain.replace(/^\./, '')}${cookie.path}`, 'SESSION');
@@ -346,7 +623,7 @@ app.whenReady().then(async () => {
   };
   handle('desktop:notify', (_event, payload) => notifyDesktop(payload));
   function checkReminders() {
-    if (!remindersOffline || !activeAccount) return;
+    if (expireOfflineBinding() || !remindersOffline || !activeAccount) return;
     const key = 'reminders-delivered';
     const delivered = new Set(localStore.readDraft(activeAccount.scope, key) || []);
     const todos = localStore.get(activeAccount.scope, '/api/employee/personal-todos')?.value || [];
@@ -356,7 +633,17 @@ app.whenReady().then(async () => {
     }
     localStore.draft(activeAccount.scope, key, [...delivered].slice(-500));
   }
-  handle('reminders:check', (_event, context, offline) => { requireCache(context); remindersOffline = offline === true; checkReminders(); });
+  const updateReminderConnectivity = (result) => {
+    if (result) { remindersOffline = result.offline; checkReminders(); }
+    return result;
+  };
+  handle('reminders:check', async (_event, context, offline) =>
+    updateReminderConnectivity(await checkAccountConnectivity(context, offline === true, false)));
+  handle('cache:connectivity', async (_event, userId, loginName, offline, urgent) => {
+    const user = activeAccount?.user;
+    if (!user || !cacheContext || String(user.userId) !== userId || user.loginName !== loginName) return null;
+    return updateReminderConnectivity(await checkAccountConnectivity(cacheContext, offline === true, urgent === true));
+  });
   reminderTimer = setInterval(checkReminders, 30000); reminderTimer.unref();
   handle('desktop:download', (event, rawUrl, metadata) => {
     const url = new URL(rawUrl, mainWindow.webContents.getURL());
@@ -405,4 +692,9 @@ app.on('before-quit', () => {
   saveWindowState();
   for (const n of notifications.values()) n.close();
 });
-app.on('will-quit', () => { clearInterval(reminderTimer); appServer?.close(); localStore?.close(); store?.close(); });
+app.on('will-quit', () => {
+  clearInterval(reminderTimer);
+  clearOfflineExpiry();
+  powerMonitor.removeListener('resume', expireOfflineBinding);
+  appServer?.close(); localStore?.close(); store?.close();
+});

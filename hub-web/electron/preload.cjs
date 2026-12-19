@@ -4,6 +4,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('workforceDesktop', {
   platform: process.platform,
   bindCacheAccount: () => ipcRenderer.invoke('cache:bind-account'),
+  checkCacheConnectivity: (...args) => ipcRenderer.invoke('cache:connectivity', ...args),
   cacheContext: () => ipcRenderer.invoke('cache:context'),
   logoutCache: () => ipcRenderer.invoke('cache:logout'),
   cacheGet: (context, key) => ipcRenderer.invoke('cache:get', context, key),
@@ -49,6 +50,11 @@ contextBridge.exposeInMainWorld('workforceDesktop', {
   removeMessage: (context, messageId) => ipcRenderer.invoke('messages:remove', context, messageId),
   clearMessages: (context, conversationId) => ipcRenderer.invoke('messages:clear', context, conversationId),
   writeLocalUpload: (uploadPath, content) => ipcRenderer.invoke('files:write-local-upload', uploadPath, content),
+  openImageViewer: (payload) => ipcRenderer.invoke('image-viewer:open', payload),
+  initialImageViewerData: () => ipcRenderer.invoke('image-viewer:initial'),
+  closeImageViewer: () => ipcRenderer.invoke('image-viewer:close'),
+  saveOriginalImage: (payload) => ipcRenderer.invoke('image-viewer:save-original', payload),
+  saveImage: (payload) => ipcRenderer.invoke('image-viewer:save', payload),
   capture: process.env.HUB_DESKTOP_CAPTURE
     ? () => ipcRenderer.sendSync('desktop:capture') : undefined,
 });

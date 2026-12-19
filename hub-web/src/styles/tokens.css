@@ -77,6 +77,16 @@
   --hw-tile-purple: #7c5cbf;
   --hw-tile-red: #d93026;
   --hw-tile-gray: #5f6b7a;
+
+  /* 独立图片查看窗口：不随主题切换的暗色窗口 */
+  --hw-viewer-bg: #14171c;
+  --hw-viewer-bar: #1d222a;
+  --hw-viewer-border: #2e3642;
+  --hw-viewer-fg: #e9edf2;
+  --hw-viewer-muted: #9aa4b1;
+  --hw-viewer-hover: #ffffff14;
+  --hw-viewer-active: #ffffff29;
+  --hw-viewer-scrim: #0000009c;
 }
 
 [data-theme='dark'] {

@@ -36,3 +36,22 @@ test('同源代理保留请求与认证 Cookie，透传错误状态并报告认�
     assert.equal(observed[0][0], '/api/employee/auth/me');
   } finally { app.close(); remote.closeAllConnections(); remote.close(); }
 });
+
+
+test('回环浏览器中止图片读取时代理关闭未完成的上游请求', { timeout: 3000 }, async () => {
+  let onClosed;
+  const closed = new Promise((resolve) => { onClosed = resolve; });
+  const remote = http.createServer((_request, response) => {
+    response.once('close', () => onClosed(response.writableEnded));
+    response.writeHead(200, { 'Content-Type': 'image/png' });
+    response.write('fixture');
+  });
+  await new Promise((resolve) => remote.listen(0, '127.0.0.1', resolve));
+  const app = await startAppServer({ root: os.tmpdir(), backend: 'http://127.0.0.1:' + remote.address().port });
+  const controller = new AbortController();
+  try {
+    await fetch(app.origin + '/api/employee/im/attachments/download/IMDL1', { signal: controller.signal });
+    controller.abort();
+    assert.equal(await closed, false);
+  } finally { app.close(); remote.closeAllConnections(); remote.close(); }
+});

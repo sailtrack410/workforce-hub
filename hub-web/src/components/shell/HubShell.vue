@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 桌面应用壳：56px 顶导 + 可拖拽调宽的一级导航，页面负责自己的工作区。 */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   Bell, BookOpen, BookUser, CalendarDays, CheckSquare, ListTodo, ChevronDown,
@@ -18,7 +18,7 @@ import { NAV_MAX_WIDTH, NAV_MIN_WIDTH, navigationWidth } from '@/utils/imLayout'
 import { resolvedTheme as theme, savePreferences } from '@/services/preferences';
 import { useImSocket } from '@/composables/useImSocket';
 import { useDesktopNotifications } from '@/composables/useDesktopNotifications';
-import { localStatus, currentContext } from '@/services/localData';
+import { localStatus } from '@/services/localData';
 import { syncPending } from '@/services/sync';
 
 const session = useSessionStore();
@@ -33,6 +33,11 @@ const searchKeyword = ref('');
 let resizeCleanup: (() => void) | null = null;
 let notificationTimer: number | null = null;
 let removeDesktopNavigation: (() => void) | undefined;
+let stopConnectivityWatch: (() => void) | undefined;
+let connectivityRunning = false;
+let connectivityStopped = false;
+let applyingConnectivity = false;
+let queuedConnectivity: { offline: boolean; urgent: boolean } | undefined;
 const desktopNotifications = useDesktopNotifications();
 const socket = useImSocket({
   onMessage: () => { void im.loadConversations().catch(() => undefined); },
@@ -136,10 +141,40 @@ function onKeydown(event: KeyboardEvent) {
     document.querySelector<HTMLInputElement>('.hw-global-search input')?.focus();
   }
 }
-function onOnline() {
-  void syncPending().catch(() => undefined);
-  void currentContext().then(context => context ? window.workforceDesktop?.checkReminders(context, localStatus.offline) : undefined).catch(() => undefined);
+function checkConnectivity(offline = localStatus.offline, urgent = false) {
+  if (connectivityStopped || loggingOut.value || localStatus.suspended || !window.workforceDesktop?.checkCacheConnectivity) return;
+  queuedConnectivity = { offline, urgent: urgent || Boolean(queuedConnectivity?.urgent) };
+  if (!connectivityRunning) void runConnectivityChecks();
 }
+
+async function runConnectivityChecks() {
+  connectivityRunning = true;
+  try {
+    while (queuedConnectivity && !connectivityStopped && !loggingOut.value && !localStatus.suspended) {
+      const hint = queuedConnectivity;
+      queuedConnectivity = undefined;
+      const user = session.user;
+      if (!user) return;
+      const result = await window.workforceDesktop?.checkCacheConnectivity(String(user.userId), user.loginName, hint.offline, hint.urgent)
+        .catch(() => undefined);
+      if (connectivityStopped || loggingOut.value || localStatus.suspended || session.user !== user || result === undefined) continue;
+      if (result === null) {
+        loggingOut.value = true;
+        socket.close(); desktopNotifications.stop();
+        session.clearLocalSession();
+        void router.replace({ name: 'login' });
+        return;
+      }
+      // 浏览器事件和业务响应只是核验线索；/auth/me 才能认可在线身份。
+      applyingConnectivity = true;
+      localStatus.offline = result.offline;
+      applyingConnectivity = false;
+      if (!result.offline) void syncPending().catch(() => undefined);
+    }
+  } finally { connectivityRunning = false; }
+}
+function onOnline() { checkConnectivity(false, true); }
+function onOffline() { checkConnectivity(true, true); }
 function onSyncResult(event: Event) {
   const { operation, value } = (event as CustomEvent).detail;
   if (!value || !operation.path.includes('/im/conversations/') || !operation.path.endsWith('/messages')) return;
@@ -161,7 +196,12 @@ onMounted(async () => {
     return;
   }
   socket.connect();
-  window.addEventListener('online', onOnline); onOnline();
+  window.addEventListener('online', onOnline);
+  window.addEventListener('offline', onOffline);
+  stopConnectivityWatch = watch(() => localStatus.offline, (offline) => {
+    if (!applyingConnectivity) checkConnectivity(offline);
+  }, { flush: 'sync' });
+  checkConnectivity();
   window.addEventListener('workforce:sync-result', onSyncResult);
   removeDesktopNavigation = window.workforceDesktop?.onNavigate((path) => { if (session.isAuthenticated) void router.push(path); });
   void desktopNotifications.poll();
@@ -171,13 +211,17 @@ onMounted(async () => {
   // 通知未读数轮询（30s），进入通知页后由页面自行刷新
   notificationTimer = window.setInterval(() => {
     if (loggingOut.value) return;
-    onOnline();
+    checkConnectivity();
     void desktopNotifications.poll();
     notificationApi.unreadCount().then((payload) => { notificationUnread.value = payload?.unreadCount ?? 0; }).catch(() => undefined);
   }, 30000);
 });
 onBeforeUnmount(() => {
+  connectivityStopped = true;
+  queuedConnectivity = undefined;
+  stopConnectivityWatch?.();
   window.removeEventListener('online', onOnline);
+  window.removeEventListener('offline', onOffline);
   window.removeEventListener('workforce:sync-result', onSyncResult);
   socket.close(); desktopNotifications.stop(); removeDesktopNavigation?.();
   resizeCleanup?.();
