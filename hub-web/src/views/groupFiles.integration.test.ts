@@ -167,18 +167,8 @@ function stubBrowser() {
     setItem: (key: string, value: string) => { store.set(key, String(value)); },
     removeItem: (key: string) => { store.delete(key); },
   };
-  const workforceDesktop = {
-    cacheContext: vi.fn(async () => null),
-    readDraft: vi.fn(async () => null),
-    saveDraft: vi.fn(async () => undefined),
-    replaceMessages: vi.fn(async () => undefined),
-    clearMessages: vi.fn(async () => undefined),
-    removeMessage: vi.fn(async () => undefined),
-    pendingOperations: vi.fn(async () => []),
-    listMessages: vi.fn(async () => []),
-  };
   vi.stubGlobal('window', {
-    localStorage, workforceDesktop,
+    localStorage,
     setTimeout: (fn: any, ms?: number) => globalThis.setTimeout(fn, ms) as any, clearTimeout: (id: any) => globalThis.clearTimeout(id),
     addEventListener: (type: string, listener: (event: any) => void) => {
       (windowListeners[type] ??= []).push(listener);
@@ -325,7 +315,7 @@ describe('群文件完整列表入口与基础浏览（任务点 B）', () => {
     const fifth = rows[1]!;
     const downloadBtn = elements(fifth).find((item) => item.type === 'button' && collectText(item).trim() === '下载');
     click(downloadBtn);
-    await vi.waitFor(() => expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledWith('101', '9007199254740995'));
+    await vi.waitFor(() => expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledWith('101', '9007199254740995', 'ATTACHMENT'));
     expect(downloadFile).toHaveBeenCalledWith('/api/employee/im/attachments/download/T-9007199254740995');
     expect(previewItems).toHaveLength(4 - 1); // 3 条时预览区全部展示
   });
@@ -447,5 +437,31 @@ describe('群文件搜索、类型筛选与分批展示 UI（任务点 C）', ()
     expect(rowsByClass(container, 'im-group-file-row')).toHaveLength(5);
     expect(collectText(container)).toContain('匹配 5 个 · 已展示 5 个');
     expect(buttonByAria(container, '清空文件筛选')).toBeFalsy();
+  });
+});
+
+describe('群文件下载状态 UI（任务点 D1）', () => {
+  it('失败显示重试并保留列表，重试申请新票据后显示已发起下载', async () => {
+    const files = [groupFile('9007199254740993', '资料甲.txt')];
+    vi.mocked(imApi.createGroupFileDownloadTicket)
+      .mockRejectedValueOnce(new Error('下载链接已过期'))
+      .mockResolvedValueOnce({ ticketNo: 'IMDLNEW', downloadUrl: '/api/employee/im/attachments/download/IMDLNEW' } as any);
+    const { container } = await mountMessages(files);
+    openDetail(container);
+    await flushUi();
+    click(buttonByText(container, '查看全部'));
+    await flushUi();
+    click(elements(container).find((item) => item.type === 'button' && collectText(item).trim() === '下载'));
+    await flushUi();
+    await vi.waitFor(() => expect(collectText(container)).toContain('下载失败'));
+    expect(collectText(container)).toContain('资料甲.txt');
+    const retry = elements(container).find((item) => item.type === 'button' && collectText(item).trim() === '重试');
+    expect(retry).toBeTruthy();
+    click(retry);
+    await flushUi();
+    await vi.waitFor(() => expect(collectText(container)).toContain('已发起下载'));
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledTimes(2);
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenNthCalledWith(2, '101', '9007199254740993', 'ATTACHMENT');
+    expect(downloadFile).toHaveBeenCalledWith('/api/employee/im/attachments/download/IMDLNEW');
   });
 });

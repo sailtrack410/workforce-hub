@@ -936,6 +936,9 @@ const groupFilesKeyword = ref('');
 const groupFilesType = ref<GroupFileTypeFilter>('all');
 const groupFilesLimit = ref(GROUP_FILE_PAGE_SIZE);
 const groupFilesListRef = ref<HTMLElement | null>(null);
+type GroupFileDownloadPhase = 'pending' | 'started' | 'done' | 'failed';
+interface GroupFileDownloadState { phase: GroupFileDownloadPhase; error?: string; downloadId?: string; }
+const groupFileDownloads = ref<Record<string, GroupFileDownloadState>>({});
 let groupFilesContextKey = '';
 let groupFilesRequestSeq = 0;
 
@@ -956,6 +959,7 @@ function resetGroupFilesState() {
   groupFilesError.value = '';
   groupFilesLoaded.value = false;
   groupFilesDialogOpen.value = false;
+  groupFileDownloads.value = {};
   resetGroupFileFilters();
 }
 
@@ -1046,13 +1050,61 @@ watch([activeId, activeKind, () => session.user], () => {
   void loadGroupFiles();
 }, { immediate: true });
 
+function groupFileDownloadKey(file: ImGroupFileResponse) {
+  return String(file.attachmentRefId);
+}
+
+function groupFileDownloadState(file: ImGroupFileResponse) {
+  return groupFileDownloads.value[groupFileDownloadKey(file)];
+}
+
+function groupFileDownloadBusy(file: ImGroupFileResponse) {
+  const state = groupFileDownloadState(file);
+  if (!state) return false;
+  if (state.phase === 'pending') return true;
+  return state.phase === 'started' && Boolean(window.workforceDesktop);
+}
+
+function groupFileDownloadLabel(file: ImGroupFileResponse) {
+  const phase = groupFileDownloadState(file)?.phase;
+  if (phase === 'pending') return '准备下载…';
+  if (phase === 'started') return '已发起下载';
+  if (phase === 'done') return '已下载';
+  if (phase === 'failed') return '下载失败';
+  return '';
+}
+
 async function downloadGroupFile(file: ImGroupFileResponse) {
+  const key = groupFileDownloadKey(file);
+  if (groupFileDownloadBusy(file)) return;
+  const conversationId = activeId.value;
+  const user = session.user;
+  const contextKey = groupFilesContextKey;
+  if (!conversationId || activeKind.value !== 'team' || !user || !contextKey) return;
+  const sameContext = () => groupFilesContextKey === contextKey && activeId.value === conversationId
+    && activeKind.value === 'team' && session.user === user;
+  groupFileDownloads.value = { ...groupFileDownloads.value, [key]: { phase: 'pending' } };
   try {
-    const ticket = await imApi.createGroupFileDownloadTicket(file.conversationId, file.attachmentRefId);
+    const ticket = await imApi.createGroupFileDownloadTicket(conversationId, file.attachmentRefId, 'ATTACHMENT');
+    if (!sameContext()) return;
     const url = ticket.downloadUrl || ticket.url || imApi.attachmentDownloadUrl(ticket.ticketNo);
-    await downloadFile(url);
+    const desktop = window.workforceDesktop;
+    if (desktop) {
+      await desktop.download(url, { attachmentRefId: key });
+      if (!sameContext()) return;
+      groupFileDownloads.value = { ...groupFileDownloads.value, [key]: { phase: 'started' } };
+      showToast('下载已发起');
+    } else {
+      await downloadFile(url);
+      if (!sameContext()) return;
+      groupFileDownloads.value = { ...groupFileDownloads.value, [key]: { phase: 'started' } };
+      showToast('下载已发起，请在浏览器下载中查看');
+    }
   } catch (error) {
-    showToast(error instanceof Error ? error.message : '下载失败');
+    if (!sameContext()) return;
+    const message = error instanceof Error && error.message ? error.message : '下载失败';
+    groupFileDownloads.value = { ...groupFileDownloads.value, [key]: { phase: 'failed', error: message } };
+    showToast(message);
   }
 }
 
@@ -2055,7 +2107,15 @@ onBeforeUnmount(() => {
                   <small>{{ formatSize(f.fileSize) }} · {{ f.uploaderName || '—' }} · {{ groupFileTime(f.createdAt) }}</small>
                 </div>
                 <div class="im-group-file-actions">
-                  <button type="button" class="im-group-file-btn" @click="downloadGroupFile(f)">下载</button>
+                  <span
+                    v-if="groupFileDownloadState(f)" class="im-group-file-status"
+                    :class="`is-${groupFileDownloadState(f)!.phase}`"
+                    :title="groupFileDownloadState(f)?.error || undefined"
+                  >{{ groupFileDownloadLabel(f) }}</span>
+                  <button
+                    type="button" class="im-group-file-btn" :disabled="groupFileDownloadBusy(f)"
+                    @click="downloadGroupFile(f)"
+                  >{{ groupFileDownloadState(f)?.phase === 'failed' ? '重试' : '下载' }}</button>
                 </div>
               </div>
             </div>

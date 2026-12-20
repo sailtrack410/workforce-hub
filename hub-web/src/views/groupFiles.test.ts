@@ -3,6 +3,7 @@ import { effectScope, nextTick, reactive, type EffectScope } from 'vue';
 import MessagesView from './MessagesView.vue';
 import { imApi } from '@/api';
 import type { ImGroupFileResponse } from '@/api/types';
+import { downloadFile } from '@/services/download';
 
 const fixture = vi.hoisted(() => ({
   route: null as any,
@@ -10,6 +11,8 @@ const fixture = vi.hoisted(() => ({
   session: null as any,
   im: null as any,
   toast: null as any,
+  show: (...args: any[]) => fixture.toastShow?.(...args),
+  toastShow: null as any,
 }));
 
 vi.mock('vue', async (original) => ({
@@ -29,7 +32,8 @@ vi.mock('@/stores/im', async (original) => {
   const actual = await original<typeof import('@/stores/im')>();
   return { ...actual, useImStore: () => fixture.im };
 });
-vi.mock('@/composables/useToast', () => ({ useToast: () => ({ message: fixture.toast, show: vi.fn() }) }));
+vi.mock('@/composables/useToast', () => ({ useToast: () => ({ message: fixture.toast, show: (...args: any[]) => fixture.show(...args) }) }));
+vi.mock('@/services/download', () => ({ downloadFile: vi.fn(async () => undefined) }));
 vi.mock('@/api', () => ({
   imApi: {
     groupFiles: vi.fn(), conversations: vi.fn(), messages: vi.fn(), detail: vi.fn(),
@@ -90,6 +94,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(imApi.groupFiles).mockResolvedValue([] as any);
   fixture.toast = reactive({ value: '' });
+  fixture.toastShow = vi.fn();
+  vi.stubGlobal('window', {});
 });
 afterEach(() => {
   scope?.stop();
@@ -380,5 +386,114 @@ describe('群文件搜索、类型筛选与分批展示（任务点 C）', () =>
     expect(view.groupFilesType.value).toBe('all');
     expect(view.groupFilesLimit.value).toBe(20);
     expect(view.groupFiles.value).toHaveLength(5);
+  });
+});
+
+describe('群文件下载与凭证重试（任务点 D1）', () => {
+  const ticket = (no: string) => ({ ticketNo: `IMDL${no}`, downloadUrl: `/api/employee/im/attachments/download/IMDL${no}` });
+  const readyFiles = async (rows: ImGroupFileResponse[]) => {
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce(rows as any);
+    const view = setupView('101');
+    await flush();
+    return view;
+  };
+
+  it('按当前会话与附件 ID 申请 ATTACHMENT 凭证；同一文件连续点击只发一次，不阻塞其他文件', async () => {
+    const firstTicket = deferred<any>();
+    vi.mocked(imApi.createGroupFileDownloadTicket)
+      .mockReturnValueOnce(firstTicket.promise as any)
+      .mockResolvedValueOnce(ticket('B') as any);
+    const files = [
+      groupFile('9007199254740993', '资料甲.txt', { conversationId: '101' }),
+      groupFile('9007199254740995', '资料乙.txt', { conversationId: '101' }),
+    ];
+    const view = await readyFiles(files);
+    view.openGroupFilesDialog();
+    const fileA = files[0]!; const fileB = files[1]!;
+    const pendingA = view.downloadGroupFile(fileA);
+    const duplicateA = view.downloadGroupFile(fileA);
+    await flush();
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledTimes(1);
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledWith('101', '9007199254740993', 'ATTACHMENT');
+    expect(view.groupFileDownloadState(fileA).phase).toBe('pending');
+    expect(view.groupFileDownloadBusy(fileA)).toBe(true);
+    // 其他文件不被阻塞
+    await view.downloadGroupFile(fileB);
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledTimes(2);
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenLastCalledWith('101', '9007199254740995', 'ATTACHMENT');
+    expect(downloadFile).toHaveBeenCalledWith('/api/employee/im/attachments/download/IMDLB');
+    expect(view.groupFileDownloadState(fileB).phase).toBe('started');
+    expect(view.groupFileDownloadBusy(fileB)).toBe(false);
+    firstTicket.resolve(ticket('A'));
+    await Promise.all([pendingA, duplicateA]);
+    await flush();
+    expect(downloadFile).toHaveBeenCalledWith('/api/employee/im/attachments/download/IMDLA');
+    expect(downloadFile).toHaveBeenCalledTimes(2);
+    expect(view.groupFileDownloadState(fileA).phase).toBe('started');
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledTimes(2);
+  });
+
+  it('票据失败和网络失败有明确反馈、保留列表并可申请全新票据重试', async () => {
+    const files = [groupFile('9007199254740993', '资料甲.txt')];
+    const view = await readyFiles(files);
+    view.openGroupFilesDialog();
+    const file = files[0]!;
+
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockRejectedValueOnce(new Error('下载链接已过期'));
+    await view.downloadGroupFile(file);
+    expect(fixture.toastShow).toHaveBeenCalledWith('下载链接已过期');
+    expect(view.groupFileDownloadState(file).phase).toBe('failed');
+    expect(view.groupFileDownloadState(file).error).toBe('下载链接已过期');
+    expect(view.groupFiles.value).toHaveLength(1);
+
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValueOnce(ticket('NEW') as any);
+    vi.mocked(downloadFile).mockRejectedValueOnce(new Error('网络异常'));
+    await view.downloadGroupFile(file);
+    expect(fixture.toastShow).toHaveBeenLastCalledWith('网络异常');
+    expect(view.groupFileDownloadState(file).phase).toBe('failed');
+    expect(view.groupFiles.value).toHaveLength(1);
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledTimes(2);
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenLastCalledWith('101', '9007199254740993', 'ATTACHMENT');
+
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValueOnce(ticket('RETRY') as any);
+    await view.downloadGroupFile(file);
+    expect(downloadFile).toHaveBeenLastCalledWith('/api/employee/im/attachments/download/IMDLRETRY');
+    expect(view.groupFileDownloadState(file).phase).toBe('started');
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledTimes(3);
+  });
+
+  it('浏览器启动只提示已发起，不宣称落盘完成；切群或切账号后忽略旧响应且不触发下载', async () => {
+    const firstTicket = deferred<any>();
+    const secondTicket = deferred<any>();
+    vi.mocked(imApi.createGroupFileDownloadTicket)
+      .mockReturnValueOnce(firstTicket.promise as any)
+      .mockReturnValueOnce(secondTicket.promise as any);
+    const files = [groupFile('9007199254740993', '资料甲.txt')];
+    const view = await readyFiles(files);
+    view.openGroupFilesDialog();
+    const file = files[0]!;
+    const pending = view.downloadGroupFile(file);
+    fixture.route.params.conversationId = '102';
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([] as any);
+    await flush();
+    firstTicket.resolve(ticket('STALE'));
+    await pending;
+    await flush();
+    expect(downloadFile).not.toHaveBeenCalled();
+    expect(view.groupFileDownloads.value).toEqual({});
+
+    // 切回 101 并切换账号期间旧响应也不落地
+    fixture.route.params.conversationId = '101';
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([file] as any);
+    await flush();
+    const second = view.downloadGroupFile(file);
+    fixture.session.user = { userId: '2', loginName: 'p1.yi', displayName: '测试乙' };
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([file] as any);
+    await flush();
+    secondTicket.resolve(ticket('STALE2'));
+    await second;
+    await flush();
+    expect(downloadFile).not.toHaveBeenCalled();
+    expect(view.groupFileDownloads.value).toEqual({});
   });
 });

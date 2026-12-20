@@ -781,3 +781,8 @@
 }
 .im-group-files-more { display: flex; justify-content: center; margin-top: 10px; }
 .im-group-files-state .im-group-file-btn { margin-left: 10px; }
+
+/* 群文件下载状态 */
+.im-group-file-status { font-size: 11px; color: var(--hw-muted); white-space: nowrap; }
+.im-group-file-status.is-failed { color: var(--hw-red); }
+.im-group-file-status.is-done { color: var(--hw-primary); }
