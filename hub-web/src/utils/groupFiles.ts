@@ -17,18 +17,33 @@ function normalizedMime(file: Pick<ImGroupFileResponse, 'mimeType'>) {
   return (file.mimeType || '').split(';')[0].trim().toLowerCase();
 }
 
-export function groupFileCategory(file: Pick<ImGroupFileResponse, 'displayName' | 'mimeType'>): Exclude<GroupFileTypeFilter, 'all'> {
-  const mime = normalizedMime(file);
-  const name = (file.displayName || '').toLowerCase();
-  if (mime.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(name)) return 'image';
-  if (mime.startsWith('audio/') || mime.startsWith('video/') || /\.(mp3|wav|flac|aac|ogg|m4a|mp4|mov|m4v|webm|avi|mkv)$/i.test(name)) return 'media';
-  if (/\.(zip|rar|7z|tar|gz|tgz|bz2|xz)$/i.test(name) || /(?:zip|rar|7z|tar|gzip|bzip|xz)/.test(mime)) return 'archive';
+const GENERIC_MIME_TYPES = new Set(['application/octet-stream', 'binary/octet-stream', 'application/unknown']);
+
+function categoryFromMime(mime: string): Exclude<GroupFileTypeFilter, 'all'> | null {
+  if (mime.startsWith('image/')) return 'image';
+  if (mime.startsWith('audio/') || mime.startsWith('video/')) return 'media';
+  if (/(?:zip|rar|7z|tar|gzip|bzip|xz|compressed)/.test(mime)) return 'archive';
   if (
-    /\.(pdf|docx?|xlsx?|csv|pptx?|txt|md|rtf|odt|ods|odp)$/i.test(name)
-    || /(?:pdf|word|document|sheet|excel|presentation|powerpoint)/.test(mime)
+    /(?:pdf|word|document|sheet|excel|presentation|powerpoint|opendocument|rtf|csv)/.test(mime)
     || mime.startsWith('text/')
   ) return 'doc';
+  return null;
+}
+
+function categoryFromName(name: string): Exclude<GroupFileTypeFilter, 'all'> {
+  if (/\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(name)) return 'image';
+  if (/\.(mp3|wav|flac|aac|ogg|m4a|mp4|mov|m4v|webm|avi|mkv)$/i.test(name)) return 'media';
+  if (/\.(zip|rar|7z|tar|gz|tgz|bz2|xz)$/i.test(name)) return 'archive';
+  if (/\.(pdf|docx?|xlsx?|csv|pptx?|txt|md|rtf|odt|ods|odp)$/i.test(name)) return 'doc';
   return 'other';
+}
+
+export function groupFileCategory(file: Pick<ImGroupFileResponse, 'displayName' | 'mimeType'>): Exclude<GroupFileTypeFilter, 'all'> {
+  const mime = normalizedMime(file);
+  if (mime && !GENERIC_MIME_TYPES.has(mime)) {
+    return categoryFromMime(mime) ?? 'other';
+  }
+  return categoryFromName((file.displayName || '').toLowerCase());
 }
 
 export function filterGroupFiles(

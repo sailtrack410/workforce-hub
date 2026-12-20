@@ -30,6 +30,27 @@ describe('群文件类型分类与筛选', () => {
     expect(groupFileCategory(file('数据.bin', 'application/octet-stream'))).toBe('other');
   });
 
+  it('明确 MIME 优先于冲突后缀；空 MIME 与通用二进制 MIME 按扩展名兜底', () => {
+    expect(groupFileCategory(file('资料.png', 'application/pdf'))).toBe('doc');
+    expect(groupFileCategory(file('说明.pdf', 'image/png'))).toBe('image');
+    expect(groupFileCategory(file('资料.png', 'application/pdf; charset=binary'))).toBe('doc');
+    expect(groupFileCategory(file('资料.png', 'application/zip'))).toBe('archive');
+    expect(groupFileCategory(file('说明.txt', 'video/mp4'))).toBe('media');
+    expect(groupFileCategory(file('资料.png', 'application/x-unknown'))).toBe('other');
+    expect(groupFileCategory(file('照片.JPG', ''))).toBe('image');
+    expect(groupFileCategory(file('方案.pdf', '   '))).toBe('doc');
+    expect(groupFileCategory(file('资料.png', 'application/octet-stream'))).toBe('image');
+    expect(groupFileCategory(file('资料.zip', 'binary/octet-stream'))).toBe('archive');
+    expect(groupFileCategory(file('方案.pdf', 'application/unknown'))).toBe('doc');
+  });
+
+  it('分类调整不放宽预览白名单', () => {
+    expect(isPreviewableGroupFile(file('资料.png', 'application/pdf'))).toBe(false);
+    expect(isPreviewableGroupFile(file('照片.png', 'application/octet-stream'))).toBe(false);
+    expect(isAllowedGroupFilePreviewMime('application/pdf')).toBe(false);
+    expect(isAllowedGroupFilePreviewMime('application/octet-stream')).toBe(false);
+  });
+
   it('提供全部、图片、文档、音视频、压缩包、其他分类且默认分批 20', () => {
     expect(GROUP_FILE_TYPE_OPTIONS.map((item) => item.label)).toEqual(['全部', '图片', '文档', '音视频', '压缩包', '其他']);
     expect(GROUP_FILE_TYPE_OPTIONS.map((item) => item.value)).toEqual(['all', 'image', 'doc', 'media', 'archive', 'other']);
