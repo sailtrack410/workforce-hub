@@ -3,7 +3,7 @@
  * 个人中心：对齐画布「员工端-个人中心-桌面端1280」。
  * 身份摘要（含更换头像）→ 个人资料 → 个性化 → 账号安全。
  */
-import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { Clock, LogOut, Moon, SunMedium, UserRound } from 'lucide-vue-next';
 import { useRouter } from 'vue-router';
 import { useSessionStore } from '@/stores/session';
@@ -11,10 +11,9 @@ import HubAvatar from '@/components/base/HubAvatar.vue';
 import HubToast from '@/components/base/HubToast.vue';
 import HubDialog from '@/components/base/HubDialog.vue';
 import { useToast } from '@/composables/useToast';
-import { authApi, orgApi, fileApi } from '@/api';
+import { authApi, orgApi } from '@/api';
 import { uploadEmployeeFile } from '@/composables/useUpload';
 import { useEmailCode } from '@/composables/useEmailCode';
-import { localMedia } from '@/services/media';
 import { resolvedTheme, savePreferences } from '@/services/preferences';
 
 const session = useSessionStore();
@@ -24,22 +23,8 @@ const theme = resolvedTheme;
 const dialog = ref<'' | 'contact' | 'password' | 'logout' | 'name'>('');
 const contactForm = ref({ mobile: '', email: '', code: '' });
 const passwordForm = ref({ current: '', next: '', confirm: '' });
-const saving = ref(false), avatarInput = ref<HTMLInputElement | null>(null), avatarUrl = ref(''), nameDraft = ref('');
+const saving = ref(false), avatarInput = ref<HTMLInputElement | null>(null), nameDraft = ref('');
 const emailCode = useEmailCode(() => contactForm.value.email, 'BIND');
-let avatarGeneration = 0;
-
-watch(() => session.profile?.avatarAttachmentRefId, async (attachmentId) => {
-  const generation = ++avatarGeneration;
-  avatarUrl.value = '';
-  if (!attachmentId) return;
-  try {
-    const key = `avatar:${attachmentId}`;
-    let image = await localMedia(key);
-    if (!image) { const ticket = await fileApi.createDownloadTicket(attachmentId, 'INLINE'); image = await localMedia(key, fileApi.downloadUrl(ticket.ticketNo)); }
-    if (generation === avatarGeneration) avatarUrl.value = image || '';
-  } catch { /* 头像不可用时保留默认头像 */ }
-}, { immediate: true });
-onBeforeUnmount(() => { avatarGeneration++; });
 
 function openContact() {
   contactForm.value = { mobile: session.profile?.mobile || '', email: session.user?.email || '', code: '' };
@@ -120,7 +105,7 @@ async function logout() {
     </header>
 
     <section class="pc-card pc-identity">
-      <HubAvatar :label="displayName" :image="avatarUrl" size="xl" />
+      <HubAvatar :label="displayName" :attachment-id="session.profile?.avatarAttachmentRefId" size="xl" />
       <div class="pc-identity-copy">
         <strong>{{ displayName }}</strong>
         <span>{{ positionName }} · {{ departmentName }}</span>

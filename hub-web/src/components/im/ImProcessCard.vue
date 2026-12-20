@@ -4,10 +4,12 @@
  */
 import { computed } from 'vue';
 import HubAvatar from '../base/HubAvatar.vue';
+import type { EntityId } from '@/api/types';
 import type { ProcessCardData } from '@/utils/message';
 
 const props = defineProps<{
   card: ProcessCardData;
+  avatarId?: EntityId | null;
   avatarUrl?: string;
   avatarLabel?: string;
 }>();
@@ -21,7 +23,7 @@ const statusClass = computed(() => `is-${props.card.statusTone}`);
 
 <template>
   <div class="im-pc-row">
-    <HubAvatar :label="avatarLabel || 'AI'" :image="avatarUrl" size="md" agent />
+    <HubAvatar :label="avatarLabel || 'AI'" :image="avatarUrl" :attachment-id="avatarId" size="md" agent />
     <div class="im-pc">
       <header class="im-pc-head">
         <strong>{{ card.title }}</strong>

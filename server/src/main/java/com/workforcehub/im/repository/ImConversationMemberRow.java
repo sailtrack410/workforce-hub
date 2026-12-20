@@ -6,6 +6,7 @@ public record ImConversationMemberRow(
     Long memberId,
     String memberType,
     String displayName,
+    Long avatarAttachmentRefId,
     String memberRole,
     String status,
     LocalDateTime joinedAt

@@ -164,6 +164,10 @@ class ModuleImApiIntegrationTest extends LocalIntegrationTestSupport {
             .andExpect(jsonPath("$.data[0].unreadCount").value(1))
             .andExpect(jsonPath("$.data[0].pin").value(false))
             .andExpect(jsonPath("$.data[0].mute").value(false));
+
+        mockMvc.perform(get("/api/employee/im/conversations/{conversationId}", 7001L).cookie(employeeSession))
+            .andExpect(status().isOk())
+            .andExpect(jsonLong("$.data.members[1].avatarAttachmentRefId", avatarAttachmentRefId));
     }
 
     @Test
@@ -189,6 +193,10 @@ class ModuleImApiIntegrationTest extends LocalIntegrationTestSupport {
             .andExpect(jsonPath("$.data", hasSize(1)))
             .andExpect(jsonPath("$.data[0].conversationId").value(7001))
             .andExpect(jsonPath("$.data[0].avatarFileId").value(Matchers.nullValue()));
+
+        mockMvc.perform(get("/api/employee/im/conversations/{conversationId}", 7001L).cookie(employeeSession))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.members[1].avatarAttachmentRefId").value(Matchers.nullValue()));
     }
 
     @Test

@@ -5,10 +5,12 @@
 import { computed } from 'vue';
 import { BookOpen, FileText } from 'lucide-vue-next';
 import HubAvatar from '../base/HubAvatar.vue';
+import type { EntityId } from '@/api/types';
 import type { KnowledgeCardData } from '@/utils/message';
 
 const props = defineProps<{
   card: KnowledgeCardData;
+  avatarId?: EntityId | null;
   avatarUrl?: string;
   avatarLabel?: string;
 }>();
@@ -22,7 +24,7 @@ const loading = computed(() => props.card.loading);
 
 <template>
   <div class="im-kc-row">
-    <HubAvatar :label="avatarLabel || 'AI'" :image="avatarUrl" size="md" agent />
+    <HubAvatar :label="avatarLabel || 'AI'" :image="avatarUrl" :attachment-id="avatarId" size="md" agent />
     <div class="im-kc">
       <header class="im-kc-head">
         <BookOpen :size="16" :stroke-width="2" />

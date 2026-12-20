@@ -1,11 +1,26 @@
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
-import { authApi } from '@/api';
+import { authApi, orgApi } from '@/api';
 import { useSessionStore } from './session';
-vi.mock('@/api', () => ({ authApi: { login: vi.fn(), me: vi.fn() }, orgApi: {} }));
+vi.mock('@/api', () => ({
+  authApi: { login: vi.fn(), me: vi.fn() },
+  orgApi: { profile: vi.fn(), manager: async () => null, subordinates: async () => [], colleagues: async () => [], preferences: async () => null },
+}));
 vi.mock('@/stores/im', () => ({ useImStore: () => ({ $reset: vi.fn() }) }));
 beforeEach(() => { setActivePinia(createPinia()); vi.resetAllMocks(); vi.stubGlobal('window', { workforceDesktop: { bindCacheAccount: vi.fn(async () => null) } }); });
 afterEach(() => vi.unstubAllGlobals());
+it('头像更新后，较早的资料请求和网络错误都不会覆盖新头像', async () => {
+  const session = useSessionStore();
+  session.user = { userId: '1', loginName: 'fixture', displayName: 'fixture' };
+  vi.mocked(orgApi.profile).mockResolvedValueOnce({ avatarAttachmentRefId: 'old' });
+  const loading = session.loadOrgProfile();
+  session.profile = { avatarAttachmentRefId: 'new' };
+  await loading;
+  expect(session.profile.avatarAttachmentRefId).toBe('new');
+  vi.mocked(orgApi.profile).mockRejectedValueOnce(new Error('offline'));
+  await session.loadOrgProfile();
+  expect(session.profile.avatarAttachmentRefId).toBe('new');
+});
 it('需要邮箱验证或首次绑定时不标记为已登录、不绑定缓存账号', async () => {
   const session = useSessionStore();
   for (const flag of ['requiresEmailCode', 'requiresEmailBinding']) {
