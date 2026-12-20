@@ -134,6 +134,10 @@ export const useSessionStore = defineStore('hw-session', {
       if (!this.user) return Promise.resolve();
       const user = this.user;
       const previous = this.profile;
+      const previousManager = this.manager;
+      const previousSubordinates = this.subordinates;
+      const previousColleagues = this.colleagues;
+      const previousPersonalization = this.personalization;
       const run = ++this.orgProfileSeq;
       const userId = String(user.userId);
       this.orgProfileReady = false;
@@ -148,14 +152,14 @@ export const useSessionStore = defineStore('hw-session', {
           orgApi.preferences().catch(() => { failed = true; return null; }),
           orgApi.profile().then(profile => {
             // 头像独立于通讯录加载，较早的请求不能覆盖刚保存的资料。
-            if (this.user === user && this.profile === previous) this.profile = profile;
+            if (this.user === user && this.orgProfileSeq === run && this.profile === previous) this.profile = profile;
           }).catch(() => { failed = true; }),
         ]);
         if (this.user !== user || this.orgProfileSeq !== run) return;
-        this.manager = manager;
-        this.subordinates = subordinates;
-        this.colleagues = colleagues;
-        this.personalization = personalization;
+        if (this.manager === previousManager) this.manager = manager;
+        if (this.subordinates === previousSubordinates) this.subordinates = subordinates;
+        if (this.colleagues === previousColleagues) this.colleagues = colleagues;
+        if (this.personalization === previousPersonalization) this.personalization = personalization;
         if (!failed) {
           if (localStatus.offline) this.orgProfileFromCache = true;
           else this.orgProfileReady = true;
