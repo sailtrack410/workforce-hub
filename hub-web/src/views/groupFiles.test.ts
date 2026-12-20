@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { effectScope, nextTick, reactive, type EffectScope } from 'vue';
 import MessagesView from './MessagesView.vue';
 import { imApi } from '@/api';
+import { ApiError } from '@/api/http';
 import type { ImGroupFileResponse } from '@/api/types';
 import { downloadFile } from '@/services/download';
 
@@ -228,6 +229,59 @@ describe('群文件加载状态与隔离（任务点 A）', () => {
     await flush();
     expect(view.groupFilesError.value).toBe('');
     expect(view.groupFiles.value.map((file: any) => file.attachmentRefId)).toEqual(['fresh-retry', 'after-error']);
+  });
+
+  it('群列表明确 403 时清空旧列表、弹窗与下载关联，释放预览并使过时回调失效', async () => {
+    const image = groupFile('9007199254740993', '照片.png', { mimeType: 'image/png' });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new Blob(['png'], { type: 'image/png' }), { status: 200, headers: { 'Content-Type': 'image/png' } })));
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:perm-lost');
+    const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    const pendingTicket = deferred<any>();
+    vi.mocked(imApi.createGroupFileDownloadTicket)
+      .mockResolvedValueOnce({ ticketNo: 'IMDLINLINE', downloadUrl: '/api/employee/im/attachments/download/IMDLINLINE' } as any)
+      .mockReturnValueOnce(pendingTicket.promise as any);
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([image] as any);
+    const view = setupView('101');
+    await flush();
+    view.openGroupFilesDialog();
+    await view.openGroupFilePreview(image);
+    await flush();
+    expect(view.groupFilePreview.value?.url).toBe('blob:perm-lost');
+    const pendingDownload = view.downloadGroupFile(image);
+    expect(view.groupFileDownloadBusy(image)).toBe(true);
+
+    vi.mocked(imApi.groupFiles).mockRejectedValueOnce(new ApiError('无权访问该群聊', { status: 403, code: 100403 }));
+    await view.refreshGroupFiles();
+    await flush();
+    expect(view.groupFilesError.value).toBe('无权访问该群聊');
+    expect(view.groupFiles.value).toHaveLength(0);
+    expect(view.groupFilesVisible.value).toHaveLength(0);
+    expect(view.groupFilesDialogOpen.value).toBe(false);
+    expect(view.groupFilesLoaded.value).toBe(false);
+    expect(view.groupFilePreview.value).toBeNull();
+    expect(revokeUrl).toHaveBeenCalledWith('blob:perm-lost');
+    expect(view.groupFileDownloads.value).toEqual({});
+    pendingTicket.resolve({ ticketNo: 'IMDLLATE', downloadUrl: '/api/employee/im/attachments/download/IMDLLATE' });
+    await pendingDownload;
+    await flush();
+    expect(downloadFile).not.toHaveBeenCalled();
+    expect(view.groupFileDownloads.value).toEqual({});
+    expect(fixture.toastShow).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+  });
+
+  it('临时网络故障刷新失败保留旧列表、弹窗与重试入口', async () => {
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([groupFile('11', '资料.txt')] as any);
+    const view = setupView('101');
+    await flush();
+    view.openGroupFilesDialog();
+    vi.mocked(imApi.groupFiles).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await view.refreshGroupFiles();
+    await flush();
+    expect(view.groupFilesError.value).toBe('Failed to fetch');
+    expect(view.groupFilesVisible.value).toHaveLength(1);
+    expect(view.groupFilesDialogOpen.value).toBe(true);
+    expect(view.groupFilesLoaded.value).toBe(true);
   });
 
   it('切换账号立即清空旧群数据并拒绝旧账号响应', async () => {

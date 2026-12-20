@@ -30,6 +30,7 @@ import { formatSize } from '@/services/drive';
 import { downloadFile } from '@/services/download';
 import { currentContext, localStatus } from '@/services/localData';
 import { agentApi, contactsApi, fileApi, imApi } from '@/api';
+import { ApiError } from '@/api/http';
 import type { AgentResponse, EmployeeFileResponse, EntityId, ImConversationSummaryResponse, ImGroupFileResponse, ImGroupNoticeResponse, ImMessageAttachment, ImMessageResponse } from '@/api/types';
 import { toMessageView, friendlyTime, isImageAttachment, TIME_DIVIDER_GAP, type MessageView } from '@/utils/message';
 import { conversationTime, conversationWidth, resolveConversationId } from '@/utils/imLayout';
@@ -965,6 +966,7 @@ let groupFileDownloadTimer: ReturnType<typeof setTimeout> | undefined;
 let groupFileDownloadSyncing = false;
 let groupFilesContextKey = '';
 let groupFilesRequestSeq = 0;
+let groupFileLifecycleId = 0;
 
 function resetGroupFileScroll() {
   if (groupFilesListRef.value) groupFilesListRef.value.scrollTop = 0;
@@ -986,6 +988,7 @@ function stopGroupFileDownloadSync() {
 }
 
 function resetGroupFilesState() {
+  groupFileLifecycleId += 1;
   groupFiles.value = [];
   groupFilesLoading.value = false;
   groupFilesError.value = '';
@@ -1014,6 +1017,10 @@ function syncGroupFilesContext() {
   return { ...context, changed: true };
 }
 
+function isGroupFilesAccessDenied(error: unknown) {
+  return error instanceof ApiError && (error.status === 403 || error.code === 100403);
+}
+
 async function loadGroupFiles(force = false) {
   const context = syncGroupFilesContext();
   if (!context.key || !context.id || !context.user) return;
@@ -1032,7 +1039,15 @@ async function loadGroupFiles(force = false) {
   } catch (error) {
     if (seq !== groupFilesRequestSeq || groupFilesContextKey !== context.key
       || session.user !== user || activeId.value !== context.id || activeKind.value !== 'team') return;
-    groupFilesError.value = error instanceof Error && error.message ? error.message : '群文件加载失败';
+    const message = error instanceof Error && error.message ? error.message : '群文件加载失败';
+    if (isGroupFilesAccessDenied(error)) {
+      // 群级失权后移除旧列表与所有关联操作；仅保留明确提示供重试
+      groupFilesRequestSeq += 1;
+      resetGroupFilesState();
+      groupFilesError.value = message;
+      return;
+    }
+    groupFilesError.value = message;
   } finally {
     if (seq === groupFilesRequestSeq) groupFilesLoading.value = false;
   }
@@ -1271,12 +1286,13 @@ async function syncGroupFileDownloads() {
 async function syncCompletedGroupFileDownloads() {
   const desktop = window.workforceDesktop;
   if (!desktop) return;
+  const lifecycleId = groupFileLifecycleId;
   const context = await currentContext();
   if (!context) return;
   const contextKey = groupFilesContextKey;
   const user = session.user;
   const rows = await desktop.downloads(context).catch(() => null);
-  if (!rows || groupFilesContextKey !== contextKey || session.user !== user) return;
+  if (!rows || groupFileLifecycleId !== lifecycleId || groupFilesContextKey !== contextKey || session.user !== user) return;
   if (await currentContext() !== context) return;
   const next = { ...groupFileDownloads.value };
   let changed = false;
@@ -1301,9 +1317,10 @@ async function downloadGroupFile(file: ImGroupFileResponse) {
   const conversationId = activeId.value;
   const user = session.user;
   const contextKey = groupFilesContextKey;
+  const lifecycleId = groupFileLifecycleId;
   if (!conversationId || activeKind.value !== 'team' || !user || !contextKey) return;
-  const sameContext = () => groupFilesContextKey === contextKey && activeId.value === conversationId
-    && activeKind.value === 'team' && session.user === user;
+  const sameContext = () => groupFileLifecycleId === lifecycleId && groupFilesContextKey === contextKey
+    && activeId.value === conversationId && activeKind.value === 'team' && session.user === user;
   groupFileDownloads.value = { ...groupFileDownloads.value, [key]: { phase: 'pending' } };
   try {
     const ticket = await imApi.createGroupFileDownloadTicket(conversationId, file.attachmentRefId, 'ATTACHMENT');
