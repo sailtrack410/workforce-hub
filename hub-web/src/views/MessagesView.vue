@@ -947,6 +947,9 @@ interface GroupFileDownloadTarget {
   user: typeof session.user;
   key: string;
   knownIds: Set<string>;
+  startedAt: number;
+  errorCount: number;
+  downloadId?: string;
 }
 interface GroupFilePreviewState {
   key: string;
@@ -962,6 +965,8 @@ let groupFilePreviewController: AbortController | null = null;
 let reopenGroupFilesListAfterPreview = false;
 const pendingGroupFileSync = new Map<string, GroupFileDownloadTarget>();
 const GROUP_FILE_DOWNLOAD_POLL_MS = 800;
+const GROUP_FILE_DOWNLOAD_RECORD_WAIT_MS = 15_000;
+const GROUP_FILE_DOWNLOAD_QUERY_MAX_ERRORS = 3;
 let groupFileDownloadTimer: ReturnType<typeof setTimeout> | undefined;
 let groupFileDownloadSyncing = false;
 let groupFilesContextKey = '';
@@ -1239,6 +1244,13 @@ function scheduleGroupFileDownloadSync() {
   }, GROUP_FILE_DOWNLOAD_POLL_MS);
 }
 
+function failGroupFileDownloadTarget(target: GroupFileDownloadTarget, message: string) {
+  if (pendingGroupFileSync.get(target.key) !== target) return;
+  groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'failed', error: message } };
+  pendingGroupFileSync.delete(target.key);
+  showToast(message);
+}
+
 async function syncGroupFileDownloads() {
   if (groupFileDownloadSyncing || pendingGroupFileSync.size === 0) return;
   groupFileDownloadSyncing = true;
@@ -1250,29 +1262,57 @@ async function syncGroupFileDownloads() {
     }
     const first = pendingGroupFileSync.values().next().value as GroupFileDownloadTarget | undefined;
     if (!first) return;
-    const rows = await desktop.downloads(first.context).catch(() => null);
-    if (!rows || pendingGroupFileSync.size === 0) return;
+    let rows: any[] | null = null;
+    try {
+      rows = await desktop.downloads(first.context);
+    } catch {
+      rows = null;
+    }
+    if (pendingGroupFileSync.size === 0) return;
+    if (!Array.isArray(rows)) {
+      for (const target of [...pendingGroupFileSync.values()]) {
+        if (pendingGroupFileSync.get(target.key) !== target) continue;
+        if (groupFilesContextKey !== target.contextKey || activeId.value !== target.conversationId || session.user !== target.user) {
+          pendingGroupFileSync.delete(target.key);
+          continue;
+        }
+        target.errorCount += 1;
+        if (target.errorCount >= GROUP_FILE_DOWNLOAD_QUERY_MAX_ERRORS) {
+          failGroupFileDownloadTarget(target, '下载状态查询失败，请重试');
+        }
+      }
+      return;
+    }
     for (const target of [...pendingGroupFileSync.values()]) {
       if (pendingGroupFileSync.get(target.key) !== target) continue;
       if (groupFilesContextKey !== target.contextKey || activeId.value !== target.conversationId || session.user !== target.user) {
         pendingGroupFileSync.delete(target.key);
         continue;
       }
-      const match = rows
-        .filter((row: any) => row && row.direction === 'download'
-          && String(row.attachmentRefId ?? '') === target.key
-          && !target.knownIds.has(String(row.id)))
-        .sort((a: any, b: any) => Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0))[0];
-      if (!match) continue;
-      const status = String(match.status ?? '');
-      const downloadId = String(match.id);
+      target.errorCount = 0;
+      const current = target.downloadId
+        ? rows.find((row: any) => row && String(row.id) === target.downloadId)
+        : rows
+          .filter((row: any) => row && row.direction === 'download'
+            && String(row.attachmentRefId ?? '') === target.key
+            && !target.knownIds.has(String(row.id)))
+          .sort((a: any, b: any) => Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0))[0];
+      if (!current) {
+        if (target.downloadId) {
+          failGroupFileDownloadTarget(target, '下载任务不存在，请重试');
+        } else if (Date.now() - target.startedAt >= GROUP_FILE_DOWNLOAD_RECORD_WAIT_MS) {
+          failGroupFileDownloadTarget(target, '下载任务未创建，请重试');
+        }
+        continue;
+      }
+      const status = String(current.status ?? '');
+      const downloadId = String(current.id);
+      target.downloadId = downloadId;
       if (status === 'done') {
         groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'done', downloadId } };
         pendingGroupFileSync.delete(target.key);
       } else if (status === 'failed' || status === 'cancelled') {
-        groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'failed', error: '下载失败，请重试' } };
-        showToast('下载失败，请重试');
-        pendingGroupFileSync.delete(target.key);
+        failGroupFileDownloadTarget(target, '下载失败，请重试');
       } else {
         groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'started', downloadId } };
       }
@@ -1338,7 +1378,10 @@ async function downloadGroupFile(file: ImGroupFileResponse) {
       await downloadFile(url, { attachmentRefId: key });
       if (!sameContext()) return;
       groupFileDownloads.value = { ...groupFileDownloads.value, [key]: { phase: 'started' } };
-      pendingGroupFileSync.set(key, { context, contextKey, conversationId, user, key, knownIds });
+      pendingGroupFileSync.set(key, {
+        context, contextKey, conversationId, user, key, knownIds,
+        startedAt: Date.now(), errorCount: 0,
+      });
       showToast('下载已发起');
       void syncGroupFileDownloads();
     } else {
