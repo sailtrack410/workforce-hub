@@ -497,3 +497,135 @@ describe('群文件下载与凭证重试（任务点 D1）', () => {
     expect(view.groupFileDownloads.value).toEqual({});
   });
 });
+
+
+describe('桌面端下载记录关联与打开所在文件夹（任务点 D2）', () => {
+  const file = () => groupFile('9007199254740993', '桌面资料.txt');
+  const localTicket = { ticketNo: 'IMDLD1', downloadUrl: '/api/employee/im/attachments/download/IMDLD1' };
+  function desktopStub(context = 'ctx-1') {
+    const rows: any[] = [];
+    const desktop = {
+      cacheContext: vi.fn(async () => context),
+      downloads: vi.fn(async () => rows.map((row) => ({ ...row }))),
+      download: vi.fn(async (_url: string, _metadata?: { attachmentRefId?: string }) => undefined),
+      openDownload: vi.fn(async (_context: string, _id: string, _location?: boolean) => undefined),
+      rows,
+    };
+    vi.stubGlobal('window', { workforceDesktop: desktop });
+    vi.mocked(downloadFile).mockImplementation(async (url: string, metadata?: { attachmentRefId: string }) => {
+      await desktop.download(url, metadata);
+    });
+    return desktop;
+  }
+  const openFiles = async (rows: ImGroupFileResponse[], fileRows?: ImGroupFileResponse[]) => {
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce(rows as any);
+    const view = setupView('101');
+    await flush();
+    view.openGroupFilesDialog();
+    return view;
+  };
+
+  const settleDesktop = async () => { for (let i = 0; i < 6; i += 1) await flush(); };
+
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+
+  it('桌面下载发起后轮询关联新记录：完成前不可定位，完成后用当前上下文与任务 ID 打开文件夹', async () => {
+    const desktop = desktopStub();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValue(localTicket as any);
+    const target = file();
+    const view = await openFiles([target]);
+    await view.downloadGroupFile(target);
+    await flush();
+    expect(downloadFile).toHaveBeenCalledWith('/api/employee/im/attachments/download/IMDLD1', { attachmentRefId: '9007199254740993' });
+    expect(desktop.download).toHaveBeenCalledWith('/api/employee/im/attachments/download/IMDLD1', { attachmentRefId: '9007199254740993' });
+    expect(view.groupFileDownloadState(target).phase).toBe('started');
+    expect(view.canOpenGroupFileLocation(target)).toBe(false);
+    expect(view.groupFileDownloadBusy(target)).toBe(true);
+    expect(fixture.toastShow).toHaveBeenCalledWith('下载已发起');
+
+    // 连续点击不会重复发起（桌面下载进行中）
+    await view.downloadGroupFile(target);
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledTimes(1);
+    expect(desktop.download).toHaveBeenCalledTimes(1);
+
+    // 新记录刚出现但仍未完成：只关联记录，不能定位
+    desktop.rows.push({ id: 'dl-new-1', direction: 'download', attachmentRefId: '9007199254740993', status: 'pending', createdAt: 10, fileName: '桌面资料.txt' });
+    await vi.advanceTimersByTimeAsync(900);
+    await flush();
+    expect(view.groupFileDownloadState(target)).toMatchObject({ phase: 'started', downloadId: 'dl-new-1' });
+    expect(view.canOpenGroupFileLocation(target)).toBe(false);
+    expect(desktop.openDownload).not.toHaveBeenCalled();
+
+    // 完成后可定位，使用当前上下文与实际任务 ID
+    desktop.rows[0].status = 'done';
+    await vi.advanceTimersByTimeAsync(900);
+    await flush();
+    expect(view.groupFileDownloadState(target)).toMatchObject({ phase: 'done', downloadId: 'dl-new-1' });
+    expect(view.canOpenGroupFileLocation(target)).toBe(true);
+    expect(view.groupFileDownloadBusy(target)).toBe(false);
+    await view.openGroupFileFolder(target);
+    expect(desktop.openDownload).toHaveBeenCalledWith('ctx-1', 'dl-new-1', true);
+
+    // 文件已移走或删除时提示错误
+    desktop.openDownload.mockRejectedValueOnce(new Error('下载文件已移动或删除'));
+    await view.openGroupFileFolder(target);
+    expect(fixture.toastShow).toHaveBeenLastCalledWith('下载文件已移动或删除');
+    view.stopGroupFileDownloadSync();
+  });
+
+  it('复用当前账号已有已完成记录；新任务失败有反馈并可重试新票据', async () => {
+    const desktop = desktopStub();
+    const target = file();
+    desktop.rows.push({ id: 'old-done', direction: 'download', attachmentRefId: '9007199254740993', status: 'done', createdAt: 1 });
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([target] as any);
+    const view = setupView('101');
+    await settleDesktop();
+    expect(view.groupFileDownloadState(target)).toMatchObject({ phase: 'done', downloadId: 'old-done' });
+    expect(view.canOpenGroupFileLocation(target)).toBe(true);
+    expect(view.groupFileDownloadBusy(target)).toBe(false);
+
+    // 新一轮下载任务失败：明确反馈，不保留旧任务关联，可重试
+    vi.mocked(imApi.createGroupFileDownloadTicket)
+      .mockResolvedValueOnce({ ticketNo: 'IMDLA', downloadUrl: '/api/employee/im/attachments/download/IMDLA' } as any)
+      .mockResolvedValueOnce({ ticketNo: 'IMDLB', downloadUrl: '/api/employee/im/attachments/download/IMDLB' } as any);
+    view.openGroupFilesDialog();
+    await view.downloadGroupFile(target);
+    desktop.rows.push({ id: 'new-failed', direction: 'download', attachmentRefId: '9007199254740993', status: 'failed', createdAt: 20 });
+    await vi.advanceTimersByTimeAsync(900);
+    await flush();
+    expect(view.groupFileDownloadState(target).phase).toBe('failed');
+    expect(view.groupFileDownloadState(target).error).toBe('下载失败，请重试');
+    expect(view.canOpenGroupFileLocation(target)).toBe(false);
+    expect(fixture.toastShow).toHaveBeenCalledWith('下载失败，请重试');
+    expect(view.groupFileDownloadBusy(target)).toBe(false);
+
+    await view.downloadGroupFile(target);
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenLastCalledWith('101', '9007199254740993', 'ATTACHMENT');
+    expect(desktop.download).toHaveBeenLastCalledWith('/api/employee/im/attachments/download/IMDLB', { attachmentRefId: '9007199254740993' });
+    view.stopGroupFileDownloadSync();
+  });
+
+  it('切换账号清空下载关联，不能打开原账号下载记录', async () => {
+    const desktop = desktopStub();
+    const target = file();
+    desktop.rows.push({ id: 'ctx1-done', direction: 'download', attachmentRefId: '9007199254740993', status: 'done', createdAt: 1 });
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([target] as any);
+    const view = setupView('101');
+    await settleDesktop();
+    expect(view.canOpenGroupFileLocation(target)).toBe(true);
+
+    desktop.cacheContext.mockResolvedValue('ctx-2');
+    desktop.rows.length = 0;
+    desktop.downloads.mockResolvedValueOnce([]);
+    fixture.session.user = { userId: '2', loginName: 'p1.yi', displayName: '测试乙' };
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([target] as any);
+    await flush();
+    expect(view.groupFileDownloads.value).toEqual({});
+    expect(view.canOpenGroupFileLocation(target)).toBe(false);
+    await view.openGroupFileFolder(target);
+    expect(desktop.openDownload).not.toHaveBeenCalled();
+    expect(desktop.downloads).toHaveBeenLastCalledWith('ctx-2');
+    view.stopGroupFileDownloadSync();
+  });
+});

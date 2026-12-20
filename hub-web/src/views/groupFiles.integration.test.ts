@@ -465,3 +465,45 @@ describe('群文件下载状态 UI（任务点 D1）', () => {
     expect(downloadFile).toHaveBeenCalledWith('/api/employee/im/attachments/download/IMDLNEW');
   });
 });
+
+
+describe('桌面端群文件定位入口 UI（任务点 D2）', () => {
+  it('浏览器不展示打开所在文件夹；桌面仅在已完成且关联记录后展示并可调用 openDownload', async () => {
+    // 浏览器场景：已发起下载后不出现桌面专属按钮
+    const files = [groupFile('9007199254740993', '桌面资料.txt')];
+    const browserMount = await mountMessages(files);
+    openDetail(browserMount.container);
+    await flushUi();
+    click(buttonByText(browserMount.container, '查看全部'));
+    await flushUi();
+    click(elements(browserMount.container).find((item) => item.type === 'button' && collectText(item).trim() === '下载'));
+    await flushUi();
+    await vi.waitFor(() => expect(collectText(browserMount.container)).toContain('已发起下载'));
+    expect(buttonByText(browserMount.container, '打开所在文件夹')).toBeFalsy();
+
+    // 桌面场景：已有当前账号已完成下载记录，可定位
+    for (const app of mountedApps.splice(0)) app.unmount();
+    const desktop = {
+      cacheContext: vi.fn(async () => 'ctx-desktop'),
+      downloads: vi.fn(async () => [{ id: 'dl-done-1', direction: 'download', attachmentRefId: '9007199254740993', status: 'done', createdAt: 1 }]),
+      download: vi.fn(async () => undefined),
+      openDownload: vi.fn(async () => undefined),
+      readDraft: vi.fn(async () => null), saveDraft: vi.fn(async () => undefined),
+      listMessages: vi.fn(async () => []), replaceMessages: vi.fn(async () => undefined),
+      clearMessages: vi.fn(async () => undefined), removeMessage: vi.fn(async () => undefined),
+      pendingOperations: vi.fn(async () => []),
+    };
+    (window as any).workforceDesktop = desktop;
+    const desktopMount = await mountMessages(files);
+    await flushUi();
+    openDetail(desktopMount.container);
+    await flushUi();
+    click(buttonByText(desktopMount.container, '查看全部'));
+    await flushUi();
+    await vi.waitFor(() => expect(buttonByText(desktopMount.container, '打开所在文件夹')).toBeTruthy());
+    expect(collectText(desktopMount.container)).toContain('已下载');
+    click(buttonByText(desktopMount.container, '打开所在文件夹'));
+    await flushUi();
+    expect(desktop.openDownload).toHaveBeenCalledWith('ctx-desktop', 'dl-done-1', true);
+  });
+});

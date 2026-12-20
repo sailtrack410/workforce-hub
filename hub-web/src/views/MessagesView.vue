@@ -939,6 +939,18 @@ const groupFilesListRef = ref<HTMLElement | null>(null);
 type GroupFileDownloadPhase = 'pending' | 'started' | 'done' | 'failed';
 interface GroupFileDownloadState { phase: GroupFileDownloadPhase; error?: string; downloadId?: string; }
 const groupFileDownloads = ref<Record<string, GroupFileDownloadState>>({});
+interface GroupFileDownloadTarget {
+  context: string;
+  contextKey: string;
+  conversationId: string;
+  user: typeof session.user;
+  key: string;
+  knownIds: Set<string>;
+}
+const pendingGroupFileSync = new Map<string, GroupFileDownloadTarget>();
+const GROUP_FILE_DOWNLOAD_POLL_MS = 800;
+let groupFileDownloadTimer: ReturnType<typeof setTimeout> | undefined;
+let groupFileDownloadSyncing = false;
 let groupFilesContextKey = '';
 let groupFilesRequestSeq = 0;
 
@@ -953,12 +965,21 @@ function resetGroupFileFilters() {
   resetGroupFileScroll();
 }
 
+function stopGroupFileDownloadSync() {
+  if (groupFileDownloadTimer !== undefined) {
+    clearTimeout(groupFileDownloadTimer);
+    groupFileDownloadTimer = undefined;
+  }
+  pendingGroupFileSync.clear();
+}
+
 function resetGroupFilesState() {
   groupFiles.value = [];
   groupFilesLoading.value = false;
   groupFilesError.value = '';
   groupFilesLoaded.value = false;
   groupFilesDialogOpen.value = false;
+  stopGroupFileDownloadSync();
   groupFileDownloads.value = {};
   resetGroupFileFilters();
 }
@@ -993,6 +1014,7 @@ async function loadGroupFiles(force = false) {
       || session.user !== user || activeId.value !== context.id || activeKind.value !== 'team') return;
     groupFiles.value = Array.isArray(files) ? files : [];
     groupFilesLoaded.value = true;
+    void syncCompletedGroupFileDownloads();
   } catch (error) {
     if (seq !== groupFilesRequestSeq || groupFilesContextKey !== context.key
       || session.user !== user || activeId.value !== context.id || activeKind.value !== 'team') return;
@@ -1074,6 +1096,109 @@ function groupFileDownloadLabel(file: ImGroupFileResponse) {
   return '';
 }
 
+function canOpenGroupFileLocation(file: ImGroupFileResponse) {
+  const state = groupFileDownloadState(file);
+  return Boolean(window.workforceDesktop) && state?.phase === 'done' && Boolean(state.downloadId);
+}
+
+async function openGroupFileFolder(file: ImGroupFileResponse) {
+  const desktop = window.workforceDesktop;
+  const state = groupFileDownloadState(file);
+  if (!desktop || !state || state.phase !== 'done' || !state.downloadId) return;
+  const downloadId = state.downloadId;
+  const contextKey = groupFilesContextKey;
+  const context = await currentContext();
+  if (!context) {
+    showToast('下载记录不可用');
+    return;
+  }
+  if (groupFilesContextKey !== contextKey || groupFileDownloadState(file)?.downloadId !== downloadId) return;
+  try {
+    await desktop.openDownload(context, downloadId, true);
+  } catch (error) {
+    showToast(error instanceof Error && error.message ? error.message : '打开文件位置失败');
+  }
+}
+
+function scheduleGroupFileDownloadSync() {
+  if (groupFileDownloadTimer !== undefined || pendingGroupFileSync.size === 0) return;
+  groupFileDownloadTimer = setTimeout(() => {
+    groupFileDownloadTimer = undefined;
+    void syncGroupFileDownloads();
+  }, GROUP_FILE_DOWNLOAD_POLL_MS);
+}
+
+async function syncGroupFileDownloads() {
+  if (groupFileDownloadSyncing || pendingGroupFileSync.size === 0) return;
+  groupFileDownloadSyncing = true;
+  try {
+    const desktop = window.workforceDesktop;
+    if (!desktop) {
+      stopGroupFileDownloadSync();
+      return;
+    }
+    const first = pendingGroupFileSync.values().next().value as GroupFileDownloadTarget | undefined;
+    if (!first) return;
+    const rows = await desktop.downloads(first.context).catch(() => null);
+    if (!rows || pendingGroupFileSync.size === 0) return;
+    for (const target of [...pendingGroupFileSync.values()]) {
+      if (pendingGroupFileSync.get(target.key) !== target) continue;
+      if (groupFilesContextKey !== target.contextKey || activeId.value !== target.conversationId || session.user !== target.user) {
+        pendingGroupFileSync.delete(target.key);
+        continue;
+      }
+      const match = rows
+        .filter((row: any) => row && row.direction === 'download'
+          && String(row.attachmentRefId ?? '') === target.key
+          && !target.knownIds.has(String(row.id)))
+        .sort((a: any, b: any) => Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0))[0];
+      if (!match) continue;
+      const status = String(match.status ?? '');
+      const downloadId = String(match.id);
+      if (status === 'done') {
+        groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'done', downloadId } };
+        pendingGroupFileSync.delete(target.key);
+      } else if (status === 'failed' || status === 'cancelled') {
+        groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'failed', error: '下载失败，请重试' } };
+        showToast('下载失败，请重试');
+        pendingGroupFileSync.delete(target.key);
+      } else {
+        groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'started', downloadId } };
+      }
+    }
+  } finally {
+    groupFileDownloadSyncing = false;
+    if (pendingGroupFileSync.size > 0) scheduleGroupFileDownloadSync();
+  }
+}
+
+async function syncCompletedGroupFileDownloads() {
+  const desktop = window.workforceDesktop;
+  if (!desktop) return;
+  const context = await currentContext();
+  if (!context) return;
+  const contextKey = groupFilesContextKey;
+  const user = session.user;
+  const rows = await desktop.downloads(context).catch(() => null);
+  if (!rows || groupFilesContextKey !== contextKey || session.user !== user) return;
+  if (await currentContext() !== context) return;
+  const next = { ...groupFileDownloads.value };
+  let changed = false;
+  for (const file of groupFiles.value) {
+    const key = groupFileDownloadKey(file);
+    if (next[key] && next[key].phase !== 'done') continue;
+    const done = rows
+      .filter((row: any) => row && row.direction === 'download'
+        && String(row.attachmentRefId ?? '') === key && String(row.status) === 'done')
+      .sort((a: any, b: any) => Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0))[0];
+    if (done && next[key]?.downloadId !== String(done.id)) {
+      next[key] = { phase: 'done', downloadId: String(done.id) };
+      changed = true;
+    }
+  }
+  if (changed) groupFileDownloads.value = next;
+}
+
 async function downloadGroupFile(file: ImGroupFileResponse) {
   const key = groupFileDownloadKey(file);
   if (groupFileDownloadBusy(file)) return;
@@ -1090,10 +1215,19 @@ async function downloadGroupFile(file: ImGroupFileResponse) {
     const url = ticket.downloadUrl || ticket.url || imApi.attachmentDownloadUrl(ticket.ticketNo);
     const desktop = window.workforceDesktop;
     if (desktop) {
-      await desktop.download(url, { attachmentRefId: key });
+      const context = await currentContext();
+      if (!sameContext()) return;
+      if (!context) throw new Error('下载记录不可用，请重新登录');
+      const existing = await desktop.downloads(context).catch(() => null);
+      if (!sameContext()) return;
+      if (!existing) throw new Error('下载记录不可用，请重试');
+      const knownIds = new Set(existing.map((row) => String(row.id)));
+      await downloadFile(url, { attachmentRefId: key });
       if (!sameContext()) return;
       groupFileDownloads.value = { ...groupFileDownloads.value, [key]: { phase: 'started' } };
+      pendingGroupFileSync.set(key, { context, contextKey, conversationId, user, key, knownIds });
       showToast('下载已发起');
+      void syncGroupFileDownloads();
     } else {
       await downloadFile(url);
       if (!sameContext()) return;
@@ -1422,6 +1556,7 @@ watch(activeId, async (id) => {
 onBeforeUnmount(() => {
   cancelPrivateLaunch();
   saveScrollPosition();
+  stopGroupFileDownloadSync();
   resizeCleanup?.();
 });
 </script>
@@ -2116,6 +2251,10 @@ onBeforeUnmount(() => {
                     type="button" class="im-group-file-btn" :disabled="groupFileDownloadBusy(f)"
                     @click="downloadGroupFile(f)"
                   >{{ groupFileDownloadState(f)?.phase === 'failed' ? '重试' : '下载' }}</button>
+                  <button
+                    v-if="canOpenGroupFileLocation(f)" type="button" class="im-group-file-btn"
+                    @click="openGroupFileFolder(f)"
+                  >打开所在文件夹</button>
                 </div>
               </div>
             </div>
