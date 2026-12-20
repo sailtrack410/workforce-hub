@@ -2,7 +2,7 @@
 /**
  * 通讯录：左侧分类（全部同事/我的上级/我的下属/常用联系人）+ 右侧成员列表与详情弹层。
  */
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { Search } from 'lucide-vue-next';
 import { useRouter } from 'vue-router';
 import { contactsApi, orgApi } from '@/api';
@@ -27,6 +27,8 @@ const subordinates = ref<OrgUserSummaryResponse[]>([]);
 const friends = ref<OrgUserSummaryResponse[]>([]);
 const loading = ref(true);
 const loadFailed = ref(false);
+let active = true;
+let loadSeq = 0;
 
 const categories = [
   { key: 'all', label: '全部同事' },
@@ -36,6 +38,7 @@ const categories = [
 ] as const;
 
 async function load() {
+  const seq = ++loadSeq;
   loading.value = true;
   loadFailed.value = false;
   const user = session.user;
@@ -45,6 +48,7 @@ async function load() {
     orgApi.subordinates(),
     fetchFriends(),
   ]);
+  if (!active || seq !== loadSeq) return;
   colleagues.value = colleaguesRes.status === 'fulfilled' ? colleaguesRes.value : [];
   manager.value = managerRes.status === 'fulfilled' ? managerRes.value : null;
   subordinates.value = subordinatesRes.status === 'fulfilled' ? subordinatesRes.value : [];
@@ -66,6 +70,7 @@ async function fetchFriends() {
   }
 }
 onMounted(load);
+onBeforeUnmount(() => { active = false; loadSeq += 1; });
 
 const members = computed(() => {
   const base = category.value === 'all' ? colleagues.value

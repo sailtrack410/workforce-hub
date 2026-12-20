@@ -577,4 +577,32 @@ describe('组织资料：局部断网与多次进出通讯录', () => {
     });
     expect(profileAttempts).toBeGreaterThanOrEqual(2);
   });
+
+  it('两次进入通讯录，第一次的常用联系人最后才返回，不能把新建私聊候选还原成旧成员', async () => {
+    vi.mocked(authApi.me).mockReset().mockResolvedValue(userFixture as any);
+    const { session, router, container } = await mountApp('/messages/101');
+    await vi.waitFor(() => expect(session.colleagues[0]?.realName).toBe(colleagueFixture.realName));
+    await vi.waitFor(() => expect(hasMessageInput(container)).toBe(true));
+    const oldFriends = deferred<Awaited<ReturnType<typeof contactsApi.listFriends>>>();
+    vi.mocked(contactsApi.listFriends).mockReturnValueOnce(oldFriends.promise);
+    const initialCalls = vi.mocked(contactsApi.listFriends).mock.calls.length;
+    await router.push('/contacts');
+    await vi.waitFor(() => expect(contactsApi.listFriends).toHaveBeenCalledTimes(initialCalls + 1));
+    await router.push('/workbench');
+    const joined = { ...colleagueFixture, userId: '14', realName: '新加入成员' };
+    vi.mocked(orgApi.colleagues).mockResolvedValue([joined] as any);
+    await router.push('/contacts');
+    await vi.waitFor(() => expect(session.colleagues[0]?.realName).toBe(joined.realName));
+    oldFriends.resolve([]);
+    await flushUi();
+    await router.push('/messages/101');
+    expect(router.currentRoute.value.path).toBe('/messages/101');
+    await settle();
+    await vi.waitFor(() => expect(hasMessageInput(container)).toBe(true));
+    await clickWhere(container, (item) => item.props['aria-label'] === '从通讯录发起会话', '从通讯录发起会话');
+    await vi.waitFor(() => expect(elements(container).some((item) => item.type === 'h2' && collectText(item).trim() === '新建私聊')).toBe(true));
+    const names = candidateNames(dialogByTitle(container, '新建私聊'));
+    expect(names).toContainEqual(expect.stringContaining(joined.realName));
+    expect(names).not.toContainEqual(expect.stringContaining(colleagueFixture.realName));
+  });
 });
