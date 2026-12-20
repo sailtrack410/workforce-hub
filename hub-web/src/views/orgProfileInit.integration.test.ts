@@ -606,3 +606,67 @@ describe('组织资料：局部断网与多次进出通讯录', () => {
     expect(names).not.toContainEqual(expect.stringContaining(colleagueFixture.realName));
   });
 });
+
+it.each(['确认重新联网', '服务恢复后重新进入消息页'])('头像连续两次走缓存，%s 时仍可更新且不连续重试', async (scenario) => {
+  const real = await vi.importActual<typeof import('@/api')>('@/api');
+  const desktop = (window as any).workforceDesktop;
+  desktop.cacheContext.mockResolvedValue('fixture-context');
+  desktop.cacheGet = vi.fn(async (_ctx: string, key: string) => key.endsWith('/me/profile')
+    ? { updatedAt: 1, value: { ...profileFixture, avatarAttachmentRefId: 'avatar-cached' } }
+    : null);
+  desktop.cachePut = vi.fn(async () => undefined);
+  let healthy = false;
+  let attempts = 0;
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    if (!path.endsWith('/me/profile')) throw new Error('非预期请求 ' + path);
+    ++attempts;
+    if (!healthy) return new Response(null, { status: 503 });
+    return Response.json({ code: 0, data: { ...profileFixture, avatarAttachmentRefId: 'avatar-online' } });
+  }));
+  vi.mocked(authApi.me).mockReset().mockResolvedValue(userFixture as any);
+  vi.mocked(orgApi.profile).mockImplementation(real.orgApi.profile);
+  const { session, router } = await mountApp('/messages/101');
+  await vi.waitFor(() => expect(session.profile?.avatarAttachmentRefId).toBe('avatar-cached'));
+  await settle();
+  // 同一轮服务故障中，在线核验触发的重验仍收到 503，不应自激重试。
+  (window as any).dispatchEvent({ type: 'online' });
+  await vi.waitFor(() => expect(desktop.cacheGet).toHaveBeenCalledTimes(2));
+  await settle();
+  expect(attempts).toBe(2);
+  expect(session.profile?.avatarAttachmentRefId).toBe('avatar-cached');
+
+  // 普通在线结果不能反复给同一轮故障发放新的重试机会。
+  (window as any).dispatchEvent({ type: 'online' });
+  await settle();
+  expect(attempts).toBe(2);
+  expect(localStatus.offline).toBe(false);
+
+  const now = Date.now;
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now());
+  try {
+    if (scenario === '确认重新联网') {
+      desktop.checkCacheConnectivity.mockResolvedValue({ user: userFixture, offline: true });
+      (window as any).dispatchEvent({ type: 'offline' });
+      await vi.waitFor(() => expect(localStatus.offline).toBe(true));
+      expect(attempts).toBe(2);
+      healthy = true;
+      desktop.checkCacheConnectivity.mockResolvedValue({ user: userFixture, offline: false });
+      (window as any).dispatchEvent({ type: 'online' });
+      await vi.waitFor(() => expect(localStatus.offline).toBe(false));
+    } else {
+      // 仅资料服务发生故障时，操作系统不一定派发 offline/online。
+      healthy = true;
+      clock.mockImplementation(() => now() + 120_000);
+      await router.push('/workbench');
+      await router.push('/messages/101');
+    }
+    await settle();
+    await vi.waitFor(() => {
+      expect(session.profile?.avatarAttachmentRefId, 'profile 请求次数：' + attempts).toBe('avatar-online');
+    });
+    await session.ensureOrgProfile();
+    expect(attempts).toBe(3);
+  } finally {
+    clock.mockRestore();
+  }
+});

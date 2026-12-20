@@ -6,6 +6,9 @@ import { ApiError } from '@/api/http';
 import { localStatus } from '@/services/localData';
 import { useImStore } from '@/stores/im';
 
+// 只限制旧缓存的重复校验；不新增定时器，由已有在线核验或页面入口触发。
+const ORG_PROFILE_RECHECK_MS = 60_000;
+
 // 视图层统一的联系人形态（选择器/提及/副标题使用）
 export interface ContactView {
   id: string;
@@ -34,7 +37,7 @@ export const useSessionStore = defineStore('hw-session', {
     orgProfileSeq: 0,
     orgProfileUserId: '',
     orgProfileFromCache: false,
-    orgProfileCacheRetries: 0,
+    orgProfileRetryAfter: 0,
   }),
   getters: {
     isAuthenticated: (state) => state.user !== null,
@@ -97,7 +100,7 @@ export const useSessionStore = defineStore('hw-session', {
       this.orgProfilePromise = null;
       this.orgProfileUserId = '';
       this.orgProfileFromCache = false;
-      this.orgProfileCacheRetries = 0;
+      this.orgProfileRetryAfter = 0;
       this.orgProfileSeq += 1;
       this.initialized = true;
       return result;
@@ -120,19 +123,19 @@ export const useSessionStore = defineStore('hw-session', {
       this.orgProfilePromise = null;
       this.orgProfileUserId = '';
       this.orgProfileFromCache = false;
-      this.orgProfileCacheRetries = 0;
+      this.orgProfileRetryAfter = 0;
       this.orgProfileSeq += 1;
       Object.assign(localStatus, { offline: false, cachedAt: 0, pending: 0, conflicts: 0, error: '' });
     },
-    ensureOrgProfile() {
+    ensureOrgProfile(reconnected = false) {
       if (!this.user) return Promise.resolve();
       const userId = String(this.user.userId);
       if (this.orgProfileReady && this.orgProfileUserId === userId) return Promise.resolve();
       if (this.orgProfilePromise && this.orgProfileUserId === userId) return this.orgProfilePromise;
-      // 离线/局部缓存只供当前展示，不冒充已校验的在线资料；确认在线后只做一次有界重验。
+      // 离线/局部缓存只供当前展示，不冒充已校验的在线资料；每次确认恢复联网可立即重验一次。
       if (this.orgProfileFromCache && this.orgProfileUserId === userId) {
-        if (localStatus.offline || this.orgProfileCacheRetries >= 1) return Promise.resolve();
-        this.orgProfileCacheRetries += 1;
+        if (localStatus.offline || (!reconnected && Date.now() < this.orgProfileRetryAfter)) return Promise.resolve();
+        this.orgProfileRetryAfter = Date.now() + ORG_PROFILE_RECHECK_MS;
       }
       return this.loadOrgProfile();
     },
@@ -172,7 +175,7 @@ export const useSessionStore = defineStore('hw-session', {
         if (!failed) {
           this.orgProfileFromCache = hasCacheFallback;
           this.orgProfileReady = !hasCacheFallback;
-          if (!hasCacheFallback) this.orgProfileCacheRetries = 0;
+          if (!hasCacheFallback) this.orgProfileRetryAfter = 0;
         } else if (hasCacheFallback) {
           this.orgProfileFromCache = true;
         }

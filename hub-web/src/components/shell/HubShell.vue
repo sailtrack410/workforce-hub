@@ -37,6 +37,7 @@ let stopConnectivityWatch: (() => void) | undefined;
 let connectivityRunning = false;
 let connectivityStopped = false;
 let applyingConnectivity = false;
+let verifiedOfflineUser: typeof session.user = null;
 let queuedConnectivity: { offline: boolean; urgent: boolean } | undefined;
 const desktopNotifications = useDesktopNotifications();
 const socket = useImSocket({
@@ -174,11 +175,13 @@ async function runConnectivityChecks() {
         return;
       }
       // 浏览器事件和业务响应只是核验线索；/auth/me 才能认可在线身份。
+      const reconnected = !result.offline && verifiedOfflineUser === user;
+      verifiedOfflineUser = result.offline ? user : null;
       applyingConnectivity = true;
       localStatus.offline = result.offline;
       applyingConnectivity = false;
       if (!result.offline) {
-        void session.ensureOrgProfile();
+        void session.ensureOrgProfile(reconnected);
         void syncPending().catch(() => undefined);
       }
     }
