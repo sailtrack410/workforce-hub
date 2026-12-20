@@ -764,3 +764,20 @@
 .im-group-file-btn:disabled { opacity: 0.6; cursor: default; }
 .im-group-files-spinning { animation: im-group-files-spin 900ms linear infinite; }
 @keyframes im-group-files-spin { to { transform: rotate(360deg); } }
+
+/* 群文件搜索、类型筛选与分批展示 */
+.im-group-files-toolbar { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+.im-group-files-search { flex: none; }
+.im-group-files-search input { min-width: 0; }
+.im-file-type-filters { display: flex; flex-wrap: wrap; gap: 4px; }
+.im-group-files-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 11px;
+  color: var(--hw-muted);
+}
+.im-group-files-more { display: flex; justify-content: center; margin-top: 10px; }
+.im-group-files-state .im-group-file-btn { margin-left: 10px; }

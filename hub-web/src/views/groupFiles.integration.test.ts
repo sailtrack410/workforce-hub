@@ -6,6 +6,7 @@ import MessagesView from './MessagesView.vue';
 import { useSessionStore } from '@/stores/session';
 import { useImStore } from '@/stores/im';
 import { imApi, orgApi, contactsApi, agentApi } from '@/api';
+import { GROUP_FILE_TYPE_OPTIONS } from '@/utils/groupFiles';
 import type { ImConversationSummaryResponse, ImGroupFileResponse } from '@/api/types';
 
 vi.mock('vue', async (original) => {
@@ -374,5 +375,77 @@ describe('群文件完整列表入口与基础浏览（任务点 B）', () => {
     await flushUi();
     expect(rowsByClass(container, 'im-group-file-row')).toHaveLength(0);
     expect(currentTrigger.focused).toBe(true);
+  });
+});
+
+describe('群文件搜索、类型筛选与分批展示 UI（任务点 C）', () => {
+  const manyFiles = (count: number) => Array.from({ length: count }, (_, index) => groupFile(
+    `900719925474${String(index + 1000)}`, `资料-${index + 1}.txt`,
+  ));
+  const rowIds = (container: TestNode) => rowsByClass(container, 'im-group-file-row')
+    .map((row) => String(row.props['data-attachment-ref-id']));
+
+  it.each([20, 21, 45])('%i 条先展示 20 条并按每次 20 条加载，数量统计与总数一致', async (count) => {
+    const { container } = await mountMessages(manyFiles(count));
+    openDetail(container);
+    await flushUi();
+    click(buttonByText(container, '查看全部'));
+    await flushUi();
+    expect(rowsByClass(container, 'im-group-file-row')).toHaveLength(20);
+    expect(collectText(container)).toContain(`匹配 ${count} 个 · 已展示 20 个`);
+    let expected = 20;
+    while (expected < count) {
+      const more = buttonByText(container, '加载更多');
+      expect(more).toBeTruthy();
+      click(more);
+      await flushUi();
+      expected = Math.min(count, expected + 20);
+      expect(rowsByClass(container, 'im-group-file-row')).toHaveLength(expected);
+      expect(collectText(container)).toContain(`匹配 ${count} 个 · 已展示 ${expected} 个`);
+    }
+    expect(buttonByText(container, '加载更多')).toBeFalsy();
+    const ids = rowIds(container);
+    expect(ids).toHaveLength(count);
+    expect(new Set(ids).size).toBe(count);
+    expect(collectText(container)).toContain(`资料-${count}.txt`);
+  });
+
+  it('类型筛选在完整样本上生效，区分无匹配与暂无群文件并可清空恢复；侧栏总数不随筛选改变', async () => {
+    const files = [
+      groupFile('101', '文本一.txt'),
+      groupFile('102', '文本二.txt'),
+      groupFile('103', '照片.PNG', { mimeType: 'image/png' }),
+      groupFile('104', '报告.pdf', { mimeType: 'application/pdf' }),
+      groupFile('105', '未知文件'),
+    ];
+    const { container } = await mountMessages(files);
+    openDetail(container);
+    await flushUi();
+    click(buttonByText(container, '查看全部'));
+    await flushUi();
+    const search = elements(container).find((item) => item.type === 'input' && item.props['aria-label'] === '搜索群文件');
+    expect(search).toBeTruthy();
+    expect(search?.props.placeholder).toBe('搜索文件名');
+    const typeLabels = GROUP_FILE_TYPE_OPTIONS.map((option) => option.label);
+    for (const label of typeLabels) {
+      expect(elements(container).some((item) => item.type === 'button' && collectText(item).trim() === label)).toBe(true);
+    }
+    click(elements(container).find((item) => item.type === 'button' && collectText(item).trim() === '图片'));
+    await flushUi();
+    expect(rowIds(container)).toEqual(['103']);
+    expect(collectText(container)).toContain('匹配 1 个 · 已展示 1 个');
+    const sidebarTitle = elements(container).find((item) => hasClass(item, 'im-group-title') && collectText(item).includes('文件'));
+    expect(collectText(sidebarTitle!)).toContain('5');
+
+    click(elements(container).find((item) => item.type === 'button' && collectText(item).trim() === '音视频'));
+    await flushUi();
+    expect(rowsByClass(container, 'im-group-file-row')).toHaveLength(0);
+    expect(collectText(container)).toContain('无匹配文件');
+    expect(collectText(container)).not.toContain('暂无群文件');
+    click(buttonByAria(container, '清空文件筛选'));
+    await flushUi();
+    expect(rowsByClass(container, 'im-group-file-row')).toHaveLength(5);
+    expect(collectText(container)).toContain('匹配 5 个 · 已展示 5 个');
+    expect(buttonByAria(container, '清空文件筛选')).toBeFalsy();
   });
 });

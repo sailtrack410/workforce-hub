@@ -34,6 +34,7 @@ import type { AgentResponse, EmployeeFileResponse, EntityId, ImConversationSumma
 import { toMessageView, friendlyTime, isImageAttachment, TIME_DIVIDER_GAP, type MessageView } from '@/utils/message';
 import { conversationTime, conversationWidth, resolveConversationId } from '@/utils/imLayout';
 import type { ImageViewerItem } from '@/utils/imageViewer';
+import { GROUP_FILE_PAGE_SIZE, GROUP_FILE_TYPE_OPTIONS, filterGroupFiles, type GroupFileTypeFilter } from '@/utils/groupFiles';
 
 const session = useSessionStore();
 const im = useImStore();
@@ -931,8 +932,23 @@ const groupFilesError = ref('');
 const groupFilesLoaded = ref(false);
 const groupFilesDialogOpen = ref(false);
 const groupFilesDialogTrigger = ref<HTMLElement | null>(null);
+const groupFilesKeyword = ref('');
+const groupFilesType = ref<GroupFileTypeFilter>('all');
+const groupFilesLimit = ref(GROUP_FILE_PAGE_SIZE);
+const groupFilesListRef = ref<HTMLElement | null>(null);
 let groupFilesContextKey = '';
 let groupFilesRequestSeq = 0;
+
+function resetGroupFileScroll() {
+  if (groupFilesListRef.value) groupFilesListRef.value.scrollTop = 0;
+}
+
+function resetGroupFileFilters() {
+  groupFilesKeyword.value = '';
+  groupFilesType.value = 'all';
+  groupFilesLimit.value = GROUP_FILE_PAGE_SIZE;
+  resetGroupFileScroll();
+}
 
 function resetGroupFilesState() {
   groupFiles.value = [];
@@ -940,6 +956,7 @@ function resetGroupFilesState() {
   groupFilesError.value = '';
   groupFilesLoaded.value = false;
   groupFilesDialogOpen.value = false;
+  resetGroupFileFilters();
 }
 
 function groupFileContext() {
@@ -985,9 +1002,22 @@ function retryGroupFiles() {
   return loadGroupFiles(true);
 }
 
+const groupFilesMatched = computed(() => filterGroupFiles(groupFiles.value, groupFilesKeyword.value, groupFilesType.value));
+const groupFilesVisible = computed(() => groupFilesMatched.value.slice(0, groupFilesLimit.value));
+const groupFilesHasMore = computed(() => groupFilesVisible.value.length < groupFilesMatched.value.length);
+
 function openGroupFilesDialog() {
   if (!groupFiles.value.length) return;
+  resetGroupFileFilters();
   groupFilesDialogOpen.value = true;
+}
+
+function loadMoreGroupFiles() {
+  groupFilesLimit.value += GROUP_FILE_PAGE_SIZE;
+}
+
+function clearGroupFileFilters() {
+  resetGroupFileFilters();
 }
 
 async function closeGroupFilesDialog() {
@@ -1004,6 +1034,11 @@ function refreshGroupFiles() {
 function groupFileTime(value?: string | null) {
   return value ? value.slice(0, 16).replace('T', ' ') : '—';
 }
+
+watch([groupFilesKeyword, groupFilesType], () => {
+  groupFilesLimit.value = GROUP_FILE_PAGE_SIZE;
+  resetGroupFileScroll();
+});
 
 watch([activeId, activeKind, () => session.user], () => {
   const context = syncGroupFilesContext();
@@ -1986,18 +2021,48 @@ onBeforeUnmount(() => {
         <div class="im-group-files-body">
           <p v-if="groupFilesLoading && !groupFiles.length" class="im-group-files-state" role="status">正在加载群文件…</p>
           <p v-else-if="!groupFilesLoading && !groupFiles.length && !groupFilesError" class="im-group-files-state">暂无群文件</p>
-          <div v-else-if="groupFiles.length" class="im-group-files-list">
-            <div v-for="f in groupFiles" :key="String(f.attachmentRefId)" class="im-group-file-row">
-              <span class="im-file-icon"><FileText :size="15" :stroke-width="2" /></span>
-              <div class="im-group-file-main">
-                <strong :title="f.displayName">{{ f.displayName || '未命名文件' }}</strong>
-                <small>{{ formatSize(f.fileSize) }} · {{ f.uploaderName || '—' }} · {{ groupFileTime(f.createdAt) }}</small>
-              </div>
-              <div class="im-group-file-actions">
-                <button type="button" class="im-group-file-btn" @click="downloadGroupFile(f)">下载</button>
+          <template v-else-if="groupFiles.length">
+            <div class="im-group-files-toolbar">
+              <label class="im-search im-group-files-search">
+                <Search :size="14" :stroke-width="2" />
+                <input v-model="groupFilesKeyword" type="search" aria-label="搜索群文件" placeholder="搜索文件名" />
+              </label>
+              <div class="im-file-type-filters" role="tablist" aria-label="文件类型筛选">
+                <button
+                  v-for="option in GROUP_FILE_TYPE_OPTIONS" :key="option.value" type="button" role="tab"
+                  class="im-filter-chip" :class="{ active: groupFilesType === option.value }"
+                  :aria-selected="groupFilesType === option.value" :aria-pressed="groupFilesType === option.value"
+                  @click="groupFilesType = option.value"
+                >{{ option.label }}</button>
               </div>
             </div>
-          </div>
+            <p class="im-group-files-summary" role="status">
+              <span>匹配 {{ groupFilesMatched.length }} 个 · 已展示 {{ groupFilesVisible.length }} 个</span>
+              <button v-if="groupFilesKeyword || groupFilesType !== 'all'" type="button" class="im-group-link" aria-label="清空文件筛选" @click="clearGroupFileFilters">清空筛选</button>
+            </p>
+            <div v-if="!groupFilesMatched.length" class="im-group-files-state" role="status">
+              无匹配文件
+              <button type="button" class="im-group-file-btn" @click="clearGroupFileFilters">清空筛选</button>
+            </div>
+            <div v-else ref="groupFilesListRef" class="im-group-files-list">
+              <div
+                v-for="f in groupFilesVisible" :key="String(f.attachmentRefId)" class="im-group-file-row"
+                :data-attachment-ref-id="String(f.attachmentRefId)"
+              >
+                <span class="im-file-icon"><FileText :size="15" :stroke-width="2" /></span>
+                <div class="im-group-file-main">
+                  <strong :title="f.displayName">{{ f.displayName || '未命名文件' }}</strong>
+                  <small>{{ formatSize(f.fileSize) }} · {{ f.uploaderName || '—' }} · {{ groupFileTime(f.createdAt) }}</small>
+                </div>
+                <div class="im-group-file-actions">
+                  <button type="button" class="im-group-file-btn" @click="downloadGroupFile(f)">下载</button>
+                </div>
+              </div>
+            </div>
+            <div v-if="groupFilesHasMore" class="im-group-files-more">
+              <button type="button" class="im-group-file-btn" @click="loadMoreGroupFiles">加载更多（剩余 {{ groupFilesMatched.length - groupFilesVisible.length }} 个）</button>
+            </div>
+          </template>
         </div>
         <footer class="im-dialog-foot">
           <HubButton size="sm" @click="closeGroupFilesDialog">关闭</HubButton>

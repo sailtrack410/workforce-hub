@@ -247,3 +247,138 @@ describe('群文件加载状态与隔离（任务点 A）', () => {
     expect(view.groupFilesLoading.value).toBe(false);
   });
 });
+
+describe('群文件搜索、类型筛选与分批展示（任务点 C）', () => {
+  const makeFiles = (count: number) => Array.from({ length: count }, (_, index) => groupFile(
+    `900719925474${String(index + 1000)}`,
+    `资料-${index + 1}.txt`,
+  ));
+  const readyView = async (files: ImGroupFileResponse[] = makeFiles(45)) => {
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce(files as any);
+    const view = setupView('101');
+    await flush();
+    return view;
+  };
+
+  it('45 条默认展示 20，点击加载更多按 20→40→45 展示，无重复遗漏', async () => {
+    const view = await readyView(makeFiles(45));
+    view.openGroupFilesDialog();
+    expect(view.groupFiles.value).toHaveLength(45);
+    expect(view.groupFilesMatched.value).toHaveLength(45);
+    expect(view.groupFilesVisible.value).toHaveLength(20);
+    expect(view.groupFilesHasMore.value).toBe(true);
+    view.loadMoreGroupFiles();
+    expect(view.groupFilesVisible.value).toHaveLength(40);
+    expect(view.groupFilesHasMore.value).toBe(true);
+    view.loadMoreGroupFiles();
+    expect(view.groupFilesVisible.value).toHaveLength(45);
+    expect(view.groupFilesHasMore.value).toBe(false);
+    expect(view.groupFilesVisible.value.map((file: any) => file.displayName)).toEqual(
+      Array.from({ length: 45 }, (_, index) => `资料-${index + 1}.txt`),
+    );
+    expect(new Set(view.groupFilesVisible.value.map((file: any) => file.attachmentRefId)).size).toBe(45);
+  });
+
+  it('搜索与类型在完整返回集上过滤，能直接命中第 45 条且不逐键请求接口', async () => {
+    const files = [
+      ...makeFiles(44),
+      groupFile('9007199254749999', '独特的年度报告.PDF', { mimeType: 'application/pdf', fileSize: 0 }),
+      groupFile('9007199254741111', '视频演示.MP4', { mimeType: 'video/mp4' }),
+      groupFile('9007199254742222', '照片.PNG', { mimeType: 'image/png' }),
+    ];
+    const view = await readyView(files);
+    const callCount = vi.mocked(imApi.groupFiles).mock.calls.length;
+    view.groupFilesKeyword.value = '  年度报告  ';
+    await nextTick();
+    expect(view.groupFilesMatched.value.map((file: any) => file.displayName)).toEqual(['独特的年度报告.PDF']);
+    expect(view.groupFilesVisible.value.map((file: any) => file.displayName)).toEqual(['独特的年度报告.PDF']);
+    expect(view.groupFilesHasMore.value).toBe(false);
+    expect(imApi.groupFiles).toHaveBeenCalledTimes(callCount);
+
+    view.groupFilesKeyword.value = 'mp4';
+    await nextTick();
+    expect(view.groupFilesMatched.value.map((file: any) => file.displayName)).toEqual(['视频演示.MP4']);
+    view.groupFilesKeyword.value = '';
+    view.groupFilesType.value = 'image';
+    await nextTick();
+    expect(view.groupFilesMatched.value.map((file: any) => file.displayName)).toEqual(['照片.PNG']);
+    view.groupFilesType.value = 'other';
+    await nextTick();
+    expect(view.groupFilesMatched.value).toHaveLength(0);
+    expect(view.groupFilesVisible.value).toHaveLength(0);
+    view.groupFilesType.value = 'doc';
+    view.groupFilesKeyword.value = '年度';
+    await nextTick();
+    expect(view.groupFilesMatched.value.map((file: any) => file.displayName)).toEqual(['独特的年度报告.PDF']);
+    expect(imApi.groupFiles).toHaveBeenCalledTimes(callCount);
+  });
+
+  it('先过滤后分批，搜索条件变化重置展示上限与滚动，清空条件恢复全部', async () => {
+    const files = Array.from({ length: 45 }, (_, index) => groupFile(
+      `900719925474${String(index + 1000)}`,
+      index < 25 ? `报告-${index + 1}.txt` : `其他-${index + 1}.txt`,
+    ));
+    const view = await readyView(files);
+    view.openGroupFilesDialog();
+    view.groupFilesLimit.value = 45;
+    const listEl = { scrollTop: 88 };
+    view.groupFilesListRef.value = listEl;
+    view.groupFilesKeyword.value = '报告';
+    await nextTick();
+    expect(view.groupFilesMatched.value).toHaveLength(25);
+    expect(view.groupFilesVisible.value).toHaveLength(20);
+    expect(listEl.scrollTop).toBe(0);
+    expect(view.groupFilesLimit.value).toBe(20);
+    view.loadMoreGroupFiles();
+    expect(view.groupFilesVisible.value).toHaveLength(25);
+    expect(view.groupFilesHasMore.value).toBe(false);
+
+    view.groupFilesLimit.value = 40;
+    listEl.scrollTop = 120;
+    view.groupFilesType.value = 'doc';
+    await nextTick();
+    expect(view.groupFilesLimit.value).toBe(20);
+    expect(listEl.scrollTop).toBe(0);
+
+    view.groupFilesKeyword.value = '不存在';
+    await nextTick();
+    expect(view.groupFilesMatched.value).toHaveLength(0);
+    view.clearGroupFileFilters();
+    await nextTick();
+    expect(view.groupFilesKeyword.value).toBe('');
+    expect(view.groupFilesType.value).toBe('all');
+    expect(view.groupFilesLimit.value).toBe(20);
+    expect(view.groupFilesMatched.value).toHaveLength(45);
+    expect(view.groupFilesVisible.value).toHaveLength(20);
+    expect(view.groupFiles.value).toHaveLength(45);
+  });
+
+  it('换群与切换账号重置筛选、展示上限和对话框', async () => {
+    const view = await readyView(makeFiles(30));
+    view.openGroupFilesDialog();
+    view.groupFilesKeyword.value = '资料';
+    view.groupFilesType.value = 'other';
+    view.groupFilesLimit.value = 30;
+    fixture.route.params.conversationId = '102';
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce(makeFiles(25) as any);
+    await flush();
+    expect(view.groupFilesDialogOpen.value).toBe(false);
+    expect(view.groupFilesKeyword.value).toBe('');
+    expect(view.groupFilesType.value).toBe('all');
+    expect(view.groupFilesLimit.value).toBe(20);
+    expect(view.groupFilesMatched.value).toHaveLength(25);
+
+    view.openGroupFilesDialog();
+    view.groupFilesKeyword.value = '资料-2';
+    view.groupFilesType.value = 'doc';
+    view.groupFilesLimit.value = 20;
+    fixture.session.user = { userId: '2', loginName: 'p1.yi', displayName: '测试乙' };
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce(makeFiles(5) as any);
+    await flush();
+    expect(view.groupFilesDialogOpen.value).toBe(false);
+    expect(view.groupFilesKeyword.value).toBe('');
+    expect(view.groupFilesType.value).toBe('all');
+    expect(view.groupFilesLimit.value).toBe(20);
+    expect(view.groupFiles.value).toHaveLength(5);
+  });
+});
