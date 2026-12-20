@@ -555,4 +555,34 @@ describe('群文件图片预览 UI（任务点 E）', () => {
     expect(revokeUrl).toHaveBeenCalledWith('blob:preview-ui');
     expect(rowsByClass(container, 'im-group-file-row')).toHaveLength(2);
   });
+
+  it('图片解码失败显示错误和重试预览，释放旧 URL 且保留下载', async () => {
+    const image = groupFile('9007199254740993', '照片.PNG', { mimeType: 'image/png' });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new Blob(['corrupt'], { type: 'image/png' }), { status: 200, headers: { 'Content-Type': 'image/png' } })));
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:decode-failed');
+    const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    vi.mocked(imApi.createGroupFileDownloadTicket)
+      .mockResolvedValueOnce({ ticketNo: 'IMDLINLINE', downloadUrl: '/api/employee/im/attachments/download/IMDLINLINE' } as any)
+      .mockResolvedValueOnce({ ticketNo: 'IMDLATTACH', downloadUrl: '/api/employee/im/attachments/download/IMDLATTACH' } as any)
+      .mockResolvedValueOnce({ ticketNo: 'IMDLINLINE2', downloadUrl: '/api/employee/im/attachments/download/IMDLINLINE2' } as any);
+    const { container } = await mountMessages([image]);
+    openDetail(container);
+    await flushUi();
+    click(buttonByText(container, '查看全部'));
+    await flushUi();
+    click(elements(rowsByClass(container, 'im-group-file-row')[0]).find((item) => item.type === 'button' && collectText(item).trim() === '预览'));
+    await flushUi();
+    await vi.waitFor(() => expect(elements(container).some((item) => item.type === 'img' && item.props.src === 'blob:decode-failed')).toBe(true));
+    const img = elements(container).find((item) => item.type === 'img' && item.props.src === 'blob:decode-failed')!;
+    expect(typeof img.props.onError).toBe('function');
+    img.props.onError({ target: img });
+    await flushUi();
+    expect(collectText(container)).toContain('图片无法显示，请重试');
+    expect(buttonByText(container, '重试预览')).toBeTruthy();
+    expect(revokeUrl).toHaveBeenCalledWith('blob:decode-failed');
+
+    click(buttonByText(container, '下载文件'));
+    await flushUi();
+    await vi.waitFor(() => expect(downloadFile).toHaveBeenCalledWith('/api/employee/im/attachments/download/IMDLATTACH'));
+  });
 });

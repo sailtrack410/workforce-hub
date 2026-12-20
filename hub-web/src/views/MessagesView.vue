@@ -1127,6 +1127,16 @@ function closeGroupFilePreview() {
   if (reopen) groupFilesDialogOpen.value = true;
 }
 
+function handleGroupFilePreviewImageError(event?: Event) {
+  const current = groupFilePreview.value;
+  if (!current || current.loading || current.failed) return;
+  const target = event?.target as (EventTarget & { getAttribute?: (name: string) => string | null }) | null;
+  const targetSrc = target?.getAttribute?.('src');
+  if (targetSrc && targetSrc !== current.url) return;
+  revokeGroupFilePreviewUrl(current.url);
+  groupFilePreview.value = { ...current, url: '', loading: false, failed: true, message: '图片无法显示，请重试' };
+}
+
 async function openGroupFilePreview(file: ImGroupFileResponse) {
   const conversationId = activeId.value;
   const user = session.user;
@@ -2462,6 +2472,7 @@ onBeforeUnmount(() => {
           <img
             v-else-if="groupFilePreview.url" :src="groupFilePreview.url"
             :alt="groupFilePreview.file.displayName || '图片预览'"
+            @error="handleGroupFilePreviewImageError"
           />
         </div>
         <footer class="im-dialog-foot">

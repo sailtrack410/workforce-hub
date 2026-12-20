@@ -935,6 +935,39 @@ describe('群文件安全预览（任务点 E）', () => {
     expect(imApi.createGroupFileDownloadTicket).toHaveBeenLastCalledWith('101', '9007199254740993', 'INLINE');
   });
 
+  it('图片解码失败释放旧 URL、仅响应当前图片错误，保留下载并可重试申请新票据', async () => {
+    const image = groupFile('9007199254740993', '照片.png', { mimeType: 'image/png' });
+    const view = await setupPreview([image]);
+    await view.openGroupFilePreview(image);
+    await flush();
+    expect(view.groupFilePreview.value?.url).toBe(previewUrl);
+
+    // 陈旧或非当前图片的 error 事件不得影响当前预览
+    view.handleGroupFilePreviewImageError({ target: { getAttribute: () => 'blob:stale' } } as any);
+    expect(view.groupFilePreview.value).toMatchObject({ failed: false, url: previewUrl });
+    expect(revokeUrl).not.toHaveBeenCalled();
+
+    view.handleGroupFilePreviewImageError({ target: { getAttribute: () => previewUrl } } as any);
+    await flush();
+    expect(view.groupFilePreview.value).toMatchObject({ failed: true, url: '', message: '图片无法显示，请重试' });
+    expect(revokeUrl).toHaveBeenCalledWith(previewUrl);
+
+    // 失败后仍可独立下载（申请 ATTACHMENT 票据）
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValueOnce({ ticketNo: 'IMDLDL', downloadUrl: '/api/employee/im/attachments/download/IMDLDL' } as any);
+    await view.downloadGroupFile(image);
+    await flush();
+    expect(downloadFile).toHaveBeenCalledWith('/api/employee/im/attachments/download/IMDLDL');
+
+    // 重试重新申请 INLINE 票据并恢复显示
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValueOnce({ ticketNo: 'IMDLPREVIEW2', downloadUrl: '/api/employee/im/attachments/download/IMDLPREVIEW2' } as any);
+    fetchMock.mockResolvedValueOnce(new Response(new Blob(['png-ok'], { type: 'image/png' }), { status: 200, headers: { 'Content-Type': 'image/png' } }));
+    await view.retryGroupFilePreview();
+    await flush();
+    expect(view.groupFilePreview.value).toMatchObject({ failed: false, url: previewUrl });
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenLastCalledWith('101', '9007199254740993', 'INLINE');
+    expect(createUrl).toHaveBeenCalledTimes(2);
+  });
+
   it('关闭、切群或切账号会清掉预览并释放 URL；迟到的预览响应不得重新打开窗口', async () => {
     const image = groupFile('9007199254740993', '照片.png', { mimeType: 'image/png' });
     const view = await setupPreview([image]);
