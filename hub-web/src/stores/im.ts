@@ -294,8 +294,9 @@ export const useImStore = defineStore('hw-im', {
       }
     },
     async loadDetail(conversationId: EntityId) {
+      const session = useSessionStore(), user = session.user;
       const detail = await imApi.detail(conversationId);
-      this.detailsByConversation[String(conversationId)] = detail;
+      if (session.user === user) this.detailsByConversation[String(conversationId)] = detail;
       return detail;
     },
     upsertMessage(message: ImMessageResponse) {

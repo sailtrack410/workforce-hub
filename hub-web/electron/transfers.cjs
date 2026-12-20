@@ -6,7 +6,7 @@ class Transfers {
   file(scope, id) { return path.join(this.directory, createHash('sha256').update(scope + '\n' + id).digest('hex')); }
   stage(scope, id, bytes, metadata) {
     if (!Array.isArray(bytes) || bytes.length > 128 * 1024 * 1024 || bytes.some(n => !Number.isInteger(n) || n < 0 || n > 255)) throw new Error('本机暂存文件最大 128 MB');
-    if (!metadata || typeof metadata.fileName !== 'string' || !['PERSONAL_FILE', 'IM_MESSAGE_PENDING'].includes(metadata.ownerType)) throw new Error('上传信息无效');
+    if (!metadata || typeof metadata.fileName !== 'string' || !['PERSONAL_FILE', 'IM_MESSAGE_PENDING', 'USER_AVATAR'].includes(metadata.ownerType)) throw new Error('上传信息无效');
     const file = this.file(scope, id);
     fs.writeFileSync(file + '.bin', Buffer.from(bytes), { mode: 0o600 });
     this.save(scope, id, { id, ...metadata, fileSize: bytes.length, status: 'pending', createdAt: Date.now() });

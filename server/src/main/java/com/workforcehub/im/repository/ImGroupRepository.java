@@ -177,39 +177,12 @@ public class ImGroupRepository {
         ).stream().findFirst();
     }
 
-    public List<ImConversationMemberRow> listActiveUserMembers(Long conversationId) {
-        return jdbcTemplate.query("""
-            SELECT m.member_id,
-                   m.member_type,
-                   COALESCE(u.real_name, CONCAT('USER:', m.member_id)) AS display_name,
-                   m.member_role,
-                   m.status,
-                   m.joined_at
-            FROM im_conversation_member m
-            LEFT JOIN org_user u ON m.member_type = 'USER'
-                                AND u.id = m.member_id
-                                AND u.is_deleted = 0
-            WHERE m.conversation_id = ?
-              AND m.member_type = 'USER'
-              AND m.status = 'ACTIVE'
-            ORDER BY CASE member_role
-                         WHEN 'OWNER' THEN 0
-                         WHEN 'ADMIN' THEN 1
-                         ELSE 2
-                     END,
-                     m.joined_at ASC,
-                     m.id ASC
-            """,
-            this::mapConversationMember,
-            conversationId
-        );
-    }
-
-    public List<ImConversationMemberRow> listActiveMembers(Long conversationId) {
+    public List<ImConversationMemberRow> listActiveMembers(Long conversationId, boolean includeAgentMembers) {
         return jdbcTemplate.query("""
             SELECT m.member_id,
                    m.member_type,
                    COALESCE(u.real_name, a.agent_name, CONCAT(m.member_type, ':', m.member_id)) AS display_name,
+                   CASE WHEN avatar_file.id IS NOT NULL THEN avatar_ref.id END AS avatar_attachment_ref_id,
                    m.member_role,
                    m.status,
                    m.joined_at
@@ -220,7 +193,16 @@ public class ImGroupRepository {
             LEFT JOIN agt_agent a ON m.member_type = 'AGENT'
                                  AND a.id = m.member_id
                                  AND a.is_deleted = 0
+            LEFT JOIN sys_attachment_ref avatar_ref ON avatar_ref.id = u.avatar_attachment_ref_id
+                                                  AND avatar_ref.owner_type = 'USER_AVATAR'
+                                                  AND avatar_ref.uploader_type = 'USER'
+                                                  AND avatar_ref.uploader_id = u.id
+                                                  AND avatar_ref.deleted_at IS NULL
+                                                  AND avatar_ref.is_deleted = 0
+            LEFT JOIN sys_file_object avatar_file ON avatar_file.id = avatar_ref.file_object_id
+                                                AND avatar_file.is_deleted = 0
             WHERE m.conversation_id = ?
+              AND (? OR m.member_type = 'USER')
               AND m.status = 'ACTIVE'
             ORDER BY CASE m.member_type
                          WHEN 'USER' THEN 0
@@ -236,7 +218,7 @@ public class ImGroupRepository {
                      m.id ASC
             """,
             this::mapConversationMember,
-            conversationId
+            conversationId, includeAgentMembers
         );
     }
 
@@ -479,6 +461,7 @@ public class ImGroupRepository {
             rs.getLong("member_id"),
             rs.getString("member_type"),
             rs.getString("display_name"),
+            nullableLong(rs, "avatar_attachment_ref_id"),
             rs.getString("member_role"),
             rs.getString("status"),
             rs.getTimestamp("joined_at") == null ? null : rs.getTimestamp("joined_at").toLocalDateTime()

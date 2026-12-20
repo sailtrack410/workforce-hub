@@ -120,7 +120,7 @@ async function saveRemark() {
         <HubEmpty v-if="!members.length && !loading" :title="loadFailed ? '通讯录加载失败' : '暂无成员'" :note="loadFailed ? '请稍后重试' : '换个分类或搜索条件试试'" />
         <p v-else-if="loading" class="ct-loading">加载中…</p>
         <button v-for="u in members" :key="String(u.userId)" type="button" class="ct-member" @click="openDetail(u)">
-          <HubAvatar :label="u.realName" size="md" />
+          <HubAvatar :label="u.realName" :attachment-id="u.avatarAttachmentRefId" size="md" />
           <span class="ct-member-info">
             <strong>{{ u.realName }}</strong>
             <small>{{ [u.primaryDeptName, u.positionName].filter(Boolean).join(' · ') || '—' }}</small>
@@ -136,7 +136,7 @@ async function saveRemark() {
     <HubDialog v-if="detail" @close="detail = null">
       <div class="ct-detail">
         <div class="ct-detail-head">
-          <HubAvatar :label="detail.realName" size="xl" />
+          <HubAvatar :label="detail.realName" :attachment-id="detail.avatarAttachmentRefId" size="xl" />
           <div>
             <h2>{{ detail.realName }}</h2>
             <p>{{ [detail.primaryDeptName, detail.positionName].filter(Boolean).join(' · ') || '—' }}</p>
