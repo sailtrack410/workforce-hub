@@ -34,6 +34,7 @@ export const useSessionStore = defineStore('hw-session', {
     orgProfileSeq: 0,
     orgProfileUserId: '',
     orgProfileFromCache: false,
+    orgProfileCacheRetries: 0,
   }),
   getters: {
     isAuthenticated: (state) => state.user !== null,
@@ -96,6 +97,7 @@ export const useSessionStore = defineStore('hw-session', {
       this.orgProfilePromise = null;
       this.orgProfileUserId = '';
       this.orgProfileFromCache = false;
+      this.orgProfileCacheRetries = 0;
       this.orgProfileSeq += 1;
       this.initialized = true;
       return result;
@@ -118,6 +120,7 @@ export const useSessionStore = defineStore('hw-session', {
       this.orgProfilePromise = null;
       this.orgProfileUserId = '';
       this.orgProfileFromCache = false;
+      this.orgProfileCacheRetries = 0;
       this.orgProfileSeq += 1;
       Object.assign(localStatus, { offline: false, cachedAt: 0, pending: 0, conflicts: 0, error: '' });
     },
@@ -126,8 +129,11 @@ export const useSessionStore = defineStore('hw-session', {
       const userId = String(this.user.userId);
       if (this.orgProfileReady && this.orgProfileUserId === userId) return Promise.resolve();
       if (this.orgProfilePromise && this.orgProfileUserId === userId) return this.orgProfilePromise;
-      // 离线缓存只供当前展示，不冒充已校验的在线资料。
-      if (this.orgProfileFromCache && this.orgProfileUserId === userId && localStatus.offline) return Promise.resolve();
+      // 离线/局部缓存只供当前展示，不冒充已校验的在线资料；确认在线后只做一次有界重验。
+      if (this.orgProfileFromCache && this.orgProfileUserId === userId) {
+        if (localStatus.offline || this.orgProfileCacheRetries >= 1) return Promise.resolve();
+        this.orgProfileCacheRetries += 1;
+      }
       return this.loadOrgProfile();
     },
     loadOrgProfile() {
@@ -144,13 +150,15 @@ export const useSessionStore = defineStore('hw-session', {
       this.orgProfileFromCache = false;
       this.orgProfileUserId = userId;
       let failed = false;
+      const cachedSources = { manager: false, subordinates: false, colleagues: false, preferences: false, profile: false };
+      const trackSource = (name: keyof typeof cachedSources) => (cached: boolean) => { if (cached) cachedSources[name] = true; };
       const task = (async () => {
         const [manager, subordinates, colleagues, personalization] = await Promise.all([
-          orgApi.manager().catch(() => { failed = true; return null; }),
-          orgApi.subordinates().catch(() => { failed = true; return []; }),
-          orgApi.colleagues().catch(() => { failed = true; return []; }),
-          orgApi.preferences().catch(() => { failed = true; return null; }),
-          orgApi.profile().then(profile => {
+          orgApi.manager(trackSource('manager')).catch(() => { failed = true; return null; }),
+          orgApi.subordinates(trackSource('subordinates')).catch(() => { failed = true; return []; }),
+          orgApi.colleagues(trackSource('colleagues')).catch(() => { failed = true; return []; }),
+          orgApi.preferences(trackSource('preferences')).catch(() => { failed = true; return null; }),
+          orgApi.profile(trackSource('profile')).then(profile => {
             // 头像独立于通讯录加载，较早的请求不能覆盖刚保存的资料。
             if (this.user === user && this.orgProfileSeq === run && this.profile === previous) this.profile = profile;
           }).catch(() => { failed = true; }),
@@ -160,9 +168,13 @@ export const useSessionStore = defineStore('hw-session', {
         if (this.subordinates === previousSubordinates) this.subordinates = subordinates;
         if (this.colleagues === previousColleagues) this.colleagues = colleagues;
         if (this.personalization === previousPersonalization) this.personalization = personalization;
+        const hasCacheFallback = Object.values(cachedSources).some(Boolean) || localStatus.offline;
         if (!failed) {
-          if (localStatus.offline) this.orgProfileFromCache = true;
-          else this.orgProfileReady = true;
+          this.orgProfileFromCache = hasCacheFallback;
+          this.orgProfileReady = !hasCacheFallback;
+          if (!hasCacheFallback) this.orgProfileCacheRetries = 0;
+        } else if (hasCacheFallback) {
+          this.orgProfileFromCache = true;
         }
       })();
       const promise = task.finally(() => {

@@ -16,11 +16,14 @@ export class ApiError extends Error {
   }
 }
 
+export type SourceCallback = (cached: boolean) => void;
+
 interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   query?: Record<string, string | number | boolean | undefined>;
   cache?: boolean;
+  onSource?: SourceCallback;
 }
 
 // 需要按字符串保留精度的大整数 ID 字段
@@ -145,12 +148,18 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   }); } catch (error) {
     localStatus.offline = true;
-    if (method === 'GET') { const cached = await cachedResponse<T>(context, key); if (cached !== undefined) return cached; }
+    if (method === 'GET') {
+      const cached = await cachedResponse<T>(context, key);
+      if (cached !== undefined) { options.onSource?.(true); return cached; }
+    }
     throw error;
   }
   if ([502, 503, 504].includes(response.status)) {
     localStatus.offline = true;
-    if (method === 'GET') { const cached = await cachedResponse<T>(context, key); if (cached !== undefined) return cached; }
+    if (method === 'GET') {
+      const cached = await cachedResponse<T>(context, key);
+      if (cached !== undefined) { options.onSource?.(true); return cached; }
+    }
   } else localStatus.offline = false;
 
   const text = await response.text();
@@ -178,17 +187,17 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     if (envelope.code !== 0) {
       throw new ApiError(envelope.message || '请求失败', { code: envelope.code, requestId: envelope.requestId });
     }
-    if (method === 'GET') await storeResponse(context, key, envelope.data);
+    if (method === 'GET') { await storeResponse(context, key, envelope.data); options.onSource?.(false); }
     else await invalidateResponse(context, path);
     return envelope.data;
   }
-  if (method === 'GET') await storeResponse(context, key, payload);
+  if (method === 'GET') { await storeResponse(context, key, payload); options.onSource?.(false); }
   else await invalidateResponse(context, path);
   return payload as T;
 }
 
 export const http = {
-  get: <T>(path: string, query?: RequestOptions['query'], options: { cache?: boolean } = {}) => request<T>(path, { ...options, query }),
+  get: <T>(path: string, query?: RequestOptions['query'], options: { cache?: boolean; onSource?: SourceCallback } = {}) => request<T>(path, { ...options, query }),
   post: <T>(path: string, body?: unknown, query?: RequestOptions['query']) =>
     request<T>(path, { method: 'POST', body, query }),
   put: <T>(path: string, body?: unknown) => request<T>(path, { method: 'PUT', body }),

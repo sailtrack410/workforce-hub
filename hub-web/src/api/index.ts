@@ -55,13 +55,13 @@ export const authApi = {
 };
 
 export const orgApi = {
-  profile: () => http.get<OrgUserDetailResponse>('/api/employee/me/profile'),
+  profile: (onSource?: (cached: boolean) => void) => http.get<OrgUserDetailResponse>('/api/employee/me/profile', undefined, onSource ? { onSource } : {}),
   updateProfile: (request: { mobile?: string; avatarAttachmentRefId?: EntityId | null }) => http.put<OrgUserDetailResponse>('/api/employee/me/profile', request),
-  preferences: () => http.get<{ displayName?: string }>('/api/employee/me/preferences'),
+  preferences: (onSource?: (cached: boolean) => void) => http.get<{ displayName?: string }>('/api/employee/me/preferences', undefined, onSource ? { onSource } : {}),
   updatePreferences: (request: { displayName: string }) => http.put<{ displayName?: string }>('/api/employee/me/preferences', request),
-  manager: () => http.get<OrgUserSummaryResponse | null>('/api/employee/me/manager'),
-  subordinates: () => http.get<OrgUserSummaryResponse[]>('/api/employee/me/subordinates'),
-  colleagues: () => http.get<OrgUserSummaryResponse[]>('/api/employee/me/colleagues'),
+  manager: (onSource?: (cached: boolean) => void) => http.get<OrgUserSummaryResponse | null>('/api/employee/me/manager', undefined, onSource ? { onSource } : {}),
+  subordinates: (onSource?: (cached: boolean) => void) => http.get<OrgUserSummaryResponse[]>('/api/employee/me/subordinates', undefined, onSource ? { onSource } : {}),
+  colleagues: (onSource?: (cached: boolean) => void) => http.get<OrgUserSummaryResponse[]>('/api/employee/me/colleagues', undefined, onSource ? { onSource } : {}),
 };
 
 export const imApi = {

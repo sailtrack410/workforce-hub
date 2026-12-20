@@ -536,3 +536,45 @@ describe('真实登录/首屏视图组织资料初始化去重', () => {
     expect(session.personalization?.displayName).toBe('新昵称');
   });
 });
+
+describe('组织资料：局部断网与多次进出通讯录', () => {
+  it('仅 profile 走 503 缓存，较晚的同事接口 200 后，在线核验和重新进入消息页仍能更新头像', async () => {
+    // 使用项目实际的 HTTP 封装和缓存回退，不直接修改 localStatus.offline。
+    const real = await vi.importActual<typeof import('@/api')>('@/api');
+    const desktop = (window as any).workforceDesktop;
+    desktop.cacheContext.mockResolvedValue('fixture-context');
+    desktop.cacheGet = vi.fn(async (_ctx: string, key: string) => key.endsWith('/me/profile')
+      ? { updatedAt: 1, value: { ...profileFixture, avatarAttachmentRefId: 'avatar-cached' } }
+      : null);
+    desktop.cachePut = vi.fn(async () => undefined);
+    const holdColleagues = deferred<void>();
+    let profileAttempts = 0;
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (path.endsWith('/me/profile')) {
+        if (++profileAttempts === 1) return new Response(null, { status: 503 });
+        return Response.json({ code: 0, data: { ...profileFixture, avatarAttachmentRefId: 'avatar-online' } });
+      }
+      if (path.endsWith('/me/colleagues')) {
+        await holdColleagues.promise;
+        return Response.json({ code: 0, data: [colleagueFixture] });
+      }
+      throw new Error('非预期请求 ' + path);
+    }));
+    vi.mocked(authApi.me).mockReset().mockResolvedValue(userFixture as any);
+    vi.mocked(orgApi.profile).mockImplementation(real.orgApi.profile);
+    vi.mocked(orgApi.colleagues).mockImplementation(real.orgApi.colleagues);
+    const { session, router } = await mountApp('/messages/101');
+    await vi.waitFor(() => expect(desktop.cacheGet).toHaveBeenCalled());
+    holdColleagues.resolve();
+    await vi.waitFor(() => expect(session.colleagues[0]?.realName).toBe(colleagueFixture.realName));
+    (window as any).dispatchEvent({ type: 'online' });
+    await router.push('/workbench');
+    await router.push('/messages/101');
+    expect(router.currentRoute.value.path).toBe('/messages/101');
+    await settle();
+    await vi.waitFor(() => {
+      expect(session.profile?.avatarAttachmentRefId, 'profile 请求次数：' + profileAttempts).toBe('avatar-online');
+    });
+    expect(profileAttempts).toBeGreaterThanOrEqual(2);
+  });
+});
