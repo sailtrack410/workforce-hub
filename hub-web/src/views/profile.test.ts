@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import ProfileView from './ProfileView.vue';
 import { authApi, orgApi } from '@/api';
 const { session, router, showToast } = vi.hoisted(() => ({
-  session: { user: { userId: '1', email: 'fixture@example.test' }, profile: { mobile: 'old', avatarAttachmentRefId: '9007199254740993' }, personalization: { displayName: '' }, logout: vi.fn(), loadOrgProfile: vi.fn(), displayName: 'fixture' },
+  session: { user: { userId: '1', email: 'fixture@example.test' }, profile: { mobile: 'old', avatarAttachmentRefId: '9007199254740993' }, personalization: { displayName: '' }, logout: vi.fn(), ensureOrgProfile: vi.fn(), loadOrgProfile: vi.fn(), displayName: 'fixture' },
   router: { replace: vi.fn() }, showToast: vi.fn(),
 }));
 vi.mock('vue', async original => ({ ...await original<typeof import('vue')>(), onMounted: vi.fn(), onBeforeUnmount: vi.fn(), useSSRContext: () => ({ modules: new Set() }) }));

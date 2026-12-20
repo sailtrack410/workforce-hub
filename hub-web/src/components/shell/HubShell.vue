@@ -217,7 +217,7 @@ onMounted(async () => {
     else void router.push(path);
   });
   void desktopNotifications.poll();
-  void session.loadOrgProfile();
+  void session.ensureOrgProfile();
   void im.ensureConversationsLoaded().catch(() => undefined);
   notificationApi.unreadCount().then((payload) => { notificationUnread.value = payload?.unreadCount ?? 0; }).catch(() => undefined);
   // 通知未读数轮询（30s），进入通知页后由页面自行刷新

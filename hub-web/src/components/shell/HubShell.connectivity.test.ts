@@ -7,7 +7,7 @@ import type { CurrentUserResponse } from '@/api/types';
 const fixture = vi.hoisted(() => {
   const session = {
     user: null as CurrentUserResponse | null, initialized: true, isAuthenticated: true,
-    loadOrgProfile: vi.fn(async () => undefined), clearLocalSession: vi.fn(),
+    ensureOrgProfile: vi.fn(async () => undefined), loadOrgProfile: vi.fn(async () => undefined), clearLocalSession: vi.fn(),
   };
   return {
     session, mounted: [] as Array<() => Promise<void>>, cleanups: [] as Array<() => void>,

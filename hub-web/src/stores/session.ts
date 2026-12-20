@@ -29,6 +29,10 @@ export const useSessionStore = defineStore('hw-session', {
     colleagues: [] as OrgUserSummaryResponse[],
     initialized: false,
     personalization: null as { displayName?: string } | null,
+    orgProfileReady: false,
+    orgProfilePromise: null as Promise<void> | null,
+    orgProfileSeq: 0,
+    orgProfileUserId: '',
   }),
   getters: {
     isAuthenticated: (state) => state.user !== null,
@@ -84,6 +88,13 @@ export const useSessionStore = defineStore('hw-session', {
       const account = await window.workforceDesktop?.bindCacheAccount?.();
       if (account && !account.offline && String(account.user.userId) === String(this.user.userId)) this.user = account.user;
       else if (account) await window.workforceDesktop?.logoutCache?.();
+      this.profile = null;
+      this.personalization = null;
+      this.manager = null; this.subordinates = []; this.colleagues = [];
+      this.orgProfileReady = false;
+      this.orgProfilePromise = null;
+      this.orgProfileUserId = '';
+      this.orgProfileSeq += 1;
       this.initialized = true;
       return result;
       } finally { localStatus.suspended = false; }
@@ -101,27 +112,51 @@ export const useSessionStore = defineStore('hw-session', {
       this.profile = null;
       this.personalization = null;
       this.manager = null; this.subordinates = []; this.colleagues = [];
+      this.orgProfileReady = false;
+      this.orgProfilePromise = null;
+      this.orgProfileUserId = '';
+      this.orgProfileSeq += 1;
       Object.assign(localStatus, { offline: false, cachedAt: 0, pending: 0, conflicts: 0, error: '' });
     },
-    async loadOrgProfile() {
-      if (!this.user) return;
+    ensureOrgProfile() {
+      if (!this.user) return Promise.resolve();
+      const userId = String(this.user.userId);
+      if (this.orgProfileReady && this.orgProfileUserId === userId) return Promise.resolve();
+      if (this.orgProfilePromise && this.orgProfileUserId === userId) return this.orgProfilePromise;
+      return this.loadOrgProfile();
+    },
+    loadOrgProfile() {
+      if (!this.user) return Promise.resolve();
       const user = this.user;
       const previous = this.profile;
-      const [manager, subordinates, colleagues, personalization] = await Promise.all([
-        orgApi.manager().catch(() => null),
-        orgApi.subordinates().catch(() => []),
-        orgApi.colleagues().catch(() => []),
-        orgApi.preferences().catch(() => null),
-        orgApi.profile().then(profile => {
-          // 头像独立于通讯录加载，较早的请求不能覆盖刚保存的资料。
-          if (this.user === user && this.profile === previous) this.profile = profile;
-        }).catch(() => undefined),
-      ]);
-      if (this.user !== user) return;
-      this.manager = manager;
-      this.subordinates = subordinates;
-      this.colleagues = colleagues;
-      this.personalization = personalization;
+      const run = ++this.orgProfileSeq;
+      const userId = String(user.userId);
+      this.orgProfileReady = false;
+      this.orgProfileUserId = userId;
+      let failed = false;
+      const task = (async () => {
+        const [manager, subordinates, colleagues, personalization] = await Promise.all([
+          orgApi.manager().catch(() => { failed = true; return null; }),
+          orgApi.subordinates().catch(() => { failed = true; return []; }),
+          orgApi.colleagues().catch(() => { failed = true; return []; }),
+          orgApi.preferences().catch(() => { failed = true; return null; }),
+          orgApi.profile().then(profile => {
+            // 头像独立于通讯录加载，较早的请求不能覆盖刚保存的资料。
+            if (this.user === user && this.profile === previous) this.profile = profile;
+          }).catch(() => { failed = true; }),
+        ]);
+        if (this.user !== user || this.orgProfileSeq !== run) return;
+        this.manager = manager;
+        this.subordinates = subordinates;
+        this.colleagues = colleagues;
+        this.personalization = personalization;
+        if (!failed) this.orgProfileReady = true;
+      })();
+      const promise = task.finally(() => {
+        if (this.orgProfilePromise === promise) this.orgProfilePromise = null;
+      });
+      this.orgProfilePromise = promise;
+      return promise;
     },
   },
 });
