@@ -973,8 +973,13 @@ interface GroupFileDownloadQuery {
   cancel: () => void;
   timeoutTimer?: ReturnType<typeof setTimeout>;
 }
+interface GroupFileSnapshotWaiter {
+  timer?: ReturnType<typeof setTimeout>;
+  cancel: () => void;
+}
 const pendingGroupFileSync = new Map<string, GroupFileDownloadTarget>();
 const activeGroupFileDownloadQueries = new Map<string, GroupFileDownloadQuery>();
+const activeGroupFileSnapshotWaiters = new Map<string, GroupFileSnapshotWaiter>();
 const GROUP_FILE_DOWNLOAD_POLL_MS = 800;
 const GROUP_FILE_DOWNLOAD_RECORD_WAIT_MS = 15_000;
 const GROUP_FILE_DOWNLOAD_QUERY_TIMEOUT_MS = 15_000;
@@ -1015,6 +1020,14 @@ function stopGroupFileDownloadSync() {
     query.cancel();
   }
   activeGroupFileDownloadQueries.clear();
+  for (const waiter of activeGroupFileSnapshotWaiters.values()) {
+    if (waiter.timer !== undefined) {
+      clearTimeout(waiter.timer);
+      waiter.timer = undefined;
+    }
+    waiter.cancel();
+  }
+  activeGroupFileSnapshotWaiters.clear();
 }
 
 function invalidateGroupFileOperations() {
@@ -1430,6 +1443,42 @@ async function syncCompletedGroupFileDownloads() {
   if (changed) groupFileDownloads.value = next;
 }
 
+type GroupFileSnapshotResult =
+  | { kind: 'rows'; rows: any[] }
+  | { kind: 'error' }
+  | { kind: 'timeout' }
+  | { kind: 'cancelled' };
+
+async function queryGroupFileDownloadSnapshot(
+  key: string,
+  desktop: NonNullable<typeof window.workforceDesktop>,
+  context: any,
+): Promise<GroupFileSnapshotResult> {
+  let cancel!: () => void;
+  const cancelled = new Promise<GroupFileSnapshotResult>((resolve) => {
+    cancel = () => resolve({ kind: 'cancelled' });
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<GroupFileSnapshotResult>((resolve) => {
+    timer = setTimeout(() => resolve({ kind: 'timeout' }), GROUP_FILE_DOWNLOAD_QUERY_TIMEOUT_MS);
+  });
+  const waiter: GroupFileSnapshotWaiter = { timer, cancel };
+  activeGroupFileSnapshotWaiters.set(key, waiter);
+  try {
+    return await Promise.race([
+      desktop.downloads(context).then(
+        (rows) => ({ kind: 'rows' as const, rows }),
+        () => ({ kind: 'error' as const }),
+      ),
+      timeout,
+      cancelled,
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (activeGroupFileSnapshotWaiters.get(key) === waiter) activeGroupFileSnapshotWaiters.delete(key);
+  }
+}
+
 async function downloadGroupFile(file: ImGroupFileResponse) {
   const key = groupFileDownloadKey(file);
   if (groupFileDownloadBusy(file)) return;
@@ -1454,10 +1503,11 @@ async function downloadGroupFile(file: ImGroupFileResponse) {
       const context = await currentContext();
       if (!sameContext()) return;
       if (!context) throw new Error('下载记录不可用，请重新登录');
-      const existing = await desktop.downloads(context).catch(() => null);
-      if (!sameContext()) return;
-      if (!existing) throw new Error('下载记录不可用，请重试');
-      const knownIds = new Set(existing.map((row) => String(row.id)));
+      const snapshot = await queryGroupFileDownloadSnapshot(key, desktop, context);
+      if (!sameContext() || snapshot.kind === 'cancelled') return;
+      if (snapshot.kind === 'timeout') throw new Error('下载记录查询超时，请重试');
+      if (snapshot.kind !== 'rows' || !Array.isArray(snapshot.rows)) throw new Error('下载记录不可用，请重试');
+      const knownIds = new Set(snapshot.rows.map((row) => String(row.id)));
       await downloadFile(url, { attachmentRefId: key });
       if (!sameContext()) return;
       groupFileDownloads.value = { ...groupFileDownloads.value, [key]: { phase: 'started' } };

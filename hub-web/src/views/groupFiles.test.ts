@@ -1026,6 +1026,187 @@ describe('桌面端下载记录关联与打开所在文件夹（任务点 D2）'
     expect(view.groupFileDownloadState(target)).toMatchObject({ phase: 'started', downloadId: 'big' });
   });
 
+  it('下载前首次记录查询超时后解锁并提示重试，迟到响应不发起下载', async () => {
+    const desktop = desktopStub();
+    const target = file();
+    const late = deferred<any[]>();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValue(localTicket as any);
+    const view = await openFiles([target]);
+    await settleDesktop();
+    desktop.downloads.mockClear();
+    desktop.downloads.mockReturnValueOnce(late.promise);
+    const pending = view.downloadGroupFile(target);
+    await settleDesktop();
+    expect(desktop.downloads).toHaveBeenCalledTimes(1);
+    expect(view.groupFileDownloadState(target).phase).toBe('pending');
+    expect(view.groupFileDownloadBusy(target)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(120000);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(target)).toMatchObject({ phase: 'failed', error: '下载记录查询超时，请重试' });
+    expect(view.groupFileDownloadBusy(target)).toBe(false);
+    expect(desktop.download).not.toHaveBeenCalled();
+    expect(fixture.toastShow).toHaveBeenCalledWith('下载记录查询超时，请重试');
+    expect(vi.getTimerCount()).toBe(0);
+
+    late.resolve([]);
+    await pending;
+    await settleDesktop();
+    expect(desktop.download).not.toHaveBeenCalled();
+    expect(view.groupFileDownloadState(target).phase).toBe('failed');
+    expect(view.groupFileDownloadBusy(target)).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('下载前记录查询超时后可手动重试并重新申请凭证，首次迟到结果不覆盖新操作', async () => {
+    const desktop = desktopStub();
+    const target = file();
+    const first = deferred<any[]>();
+    const second = deferred<any[]>();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValue(localTicket as any);
+    const view = await openFiles([target]);
+    await settleDesktop();
+    desktop.downloads.mockClear();
+    desktop.downloads.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const firstOperation = view.downloadGroupFile(target);
+    await settleDesktop();
+    await vi.advanceTimersByTimeAsync(16000);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(target).phase).toBe('failed');
+    expect(desktop.download).not.toHaveBeenCalled();
+
+    const retryOperation = view.downloadGroupFile(target);
+    await settleDesktop();
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledTimes(2);
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenLastCalledWith('101', target.attachmentRefId, 'ATTACHMENT');
+    expect(view.groupFileDownloadState(target).phase).toBe('pending');
+    expect(view.groupFileDownloadBusy(target)).toBe(true);
+    first.resolve([]);
+    await firstOperation;
+    await settleDesktop();
+    expect(desktop.download).not.toHaveBeenCalled();
+    expect(view.groupFileDownloadState(target).phase).toBe('pending');
+
+    second.resolve([]);
+    await retryOperation;
+    await settleDesktop();
+    expect(desktop.download).toHaveBeenCalledTimes(1);
+    expect(view.groupFileDownloadState(target).phase).toBe('started');
+    view.stopGroupFileDownloadSync();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('单个文件的下载前查询超时不影响其他文件及已开始或暂停的任务', async () => {
+    const desktop = desktopStub();
+    const target = file();
+    const another = groupFile('9007199254740994', '另一份.txt');
+    const pendingSnapshot = deferred<any[]>();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValue(localTicket as any);
+    const view = await openFiles([target, another]);
+    await settleDesktop();
+    desktop.downloads.mockClear();
+    desktop.downloads.mockResolvedValueOnce([]);
+    await view.downloadGroupFile(another);
+    await settleDesktop();
+    desktop.rows.push({ id: 'b-active', direction: 'download', attachmentRefId: another.attachmentRefId, status: 'paused', createdAt: 1 });
+    await vi.advanceTimersByTimeAsync(900);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(another)).toMatchObject({ phase: 'started', downloadId: 'b-active' });
+
+    desktop.downloads.mockReturnValueOnce(pendingSnapshot.promise);
+    const operation = view.downloadGroupFile(target);
+    await settleDesktop();
+    await vi.advanceTimersByTimeAsync(16000);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(target)).toMatchObject({ phase: 'failed', error: '下载记录查询超时，请重试' });
+    expect(view.groupFileDownloadBusy(target)).toBe(false);
+    expect(view.groupFileDownloadState(another)).toMatchObject({ phase: 'started', downloadId: 'b-active' });
+    expect(view.groupFileDownloadBusy(another)).toBe(true);
+    expect(view.canOpenGroupFileLocation(another)).toBe(false);
+
+    pendingSnapshot.resolve([]);
+    await operation;
+    await settleDesktop();
+    expect(view.groupFileDownloadState(another)).toMatchObject({ phase: 'started', downloadId: 'b-active' });
+    expect(desktop.download).toHaveBeenCalledTimes(1);
+    view.stopGroupFileDownloadSync();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('切群时下载前记录查询立即失效并清理计时器，迟到响应不落地', async () => {
+    const desktop = desktopStub();
+    const target = file();
+    const late = deferred<any[]>();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValue(localTicket as any);
+    const view = await openFiles([target]);
+    await settleDesktop();
+    desktop.downloads.mockClear();
+    desktop.downloads.mockReturnValueOnce(late.promise);
+    const operation = view.downloadGroupFile(target);
+    await settleDesktop();
+    expect(view.groupFileDownloadBusy(target)).toBe(true);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+    fixture.route.params.conversationId = '102';
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([] as any);
+    await settleDesktop();
+    expect(view.groupFileDownloads.value).toEqual({});
+    expect(vi.getTimerCount()).toBe(0);
+    late.resolve([]);
+    await operation;
+    await settleDesktop();
+    expect(desktop.download).not.toHaveBeenCalled();
+    expect(view.groupFileDownloads.value).toEqual({});
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('失权时下载前记录查询立即失效并清理计时器，迟到响应不落地', async () => {
+    const desktop = desktopStub();
+    const target = file();
+    const late = deferred<any[]>();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValue(localTicket as any);
+    const view = await openFiles([target]);
+    await settleDesktop();
+    desktop.downloads.mockClear();
+    desktop.downloads.mockReturnValueOnce(late.promise);
+    const operation = view.downloadGroupFile(target);
+    await settleDesktop();
+    vi.mocked(imApi.groupFiles).mockRejectedValueOnce(new ApiError('无权访问该群聊', { status: 403 }));
+    await view.refreshGroupFiles();
+    await flush();
+    expect(view.groupFilesError.value).toBe('无权访问该群聊');
+    expect(view.groupFileDownloads.value).toEqual({});
+    expect(vi.getTimerCount()).toBe(0);
+    late.resolve([]);
+    await operation;
+    await settleDesktop();
+    expect(desktop.download).not.toHaveBeenCalled();
+    expect(view.groupFileDownloads.value).toEqual({});
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('卸载时下载前记录查询等待立即失效并清理计时器，迟到响应不落地', async () => {
+    const desktop = desktopStub();
+    const target = file();
+    const late = deferred<any[]>();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValue(localTicket as any);
+    const view = await openFiles([target]);
+    await settleDesktop();
+    desktop.downloads.mockClear();
+    desktop.downloads.mockReturnValueOnce(late.promise);
+    const operation = view.downloadGroupFile(target);
+    await settleDesktop();
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    fixture.beforeUnmount();
+    expect(vi.getTimerCount()).toBe(0);
+    late.resolve([]);
+    await operation;
+    await settleDesktop();
+    expect(desktop.download).not.toHaveBeenCalled();
+    expect(view.groupFileDownloadState(target)?.phase).toBe('pending');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('切换账号清空下载关联，不能打开原账号下载记录', async () => {
     const desktop = desktopStub();
     const target = file();
