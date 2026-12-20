@@ -926,23 +926,66 @@ async function togglePreference(key: PrefKey) {
 /* 群文件（仅群聊）：进入群会话时加载 */
 const groupFiles = ref<ImGroupFileResponse[]>([]);
 const groupFilesLoading = ref(false);
-async function loadGroupFiles() {
+const groupFilesError = ref('');
+const groupFilesLoaded = ref(false);
+let groupFilesContextKey = '';
+let groupFilesRequestSeq = 0;
+
+function resetGroupFilesState() {
+  groupFiles.value = [];
+  groupFilesLoading.value = false;
+  groupFilesError.value = '';
+  groupFilesLoaded.value = false;
+}
+
+function groupFileContext() {
   const id = activeId.value;
-  if (!id || activeKind.value !== 'team') {
-    groupFiles.value = [];
-    return;
-  }
+  const user = session.user;
+  if (!id || activeKind.value !== 'team' || !user) return { key: '', id: '', user: null };
+  return { key: `${String(user.userId)}:${id}`, id, user };
+}
+
+function syncGroupFilesContext() {
+  const context = groupFileContext();
+  if (context.key === groupFilesContextKey) return { ...context, changed: false };
+  groupFilesRequestSeq += 1;
+  groupFilesContextKey = context.key;
+  resetGroupFilesState();
+  return { ...context, changed: true };
+}
+
+async function loadGroupFiles(force = false) {
+  const context = syncGroupFilesContext();
+  if (!context.key || !context.id || !context.user) return;
+  if (!force && (groupFilesLoading.value || groupFilesLoaded.value)) return;
+  const seq = ++groupFilesRequestSeq;
+  const user = context.user;
   groupFilesLoading.value = true;
+  groupFilesError.value = '';
   try {
-    const files = await imApi.groupFiles(id);
-    if (activeId.value === id) groupFiles.value = files;
-  } catch {
-    if (activeId.value === id) groupFiles.value = [];
+    const files = await imApi.groupFiles(context.id);
+    if (seq !== groupFilesRequestSeq || groupFilesContextKey !== context.key
+      || session.user !== user || activeId.value !== context.id || activeKind.value !== 'team') return;
+    groupFiles.value = Array.isArray(files) ? files : [];
+    groupFilesLoaded.value = true;
+  } catch (error) {
+    if (seq !== groupFilesRequestSeq || groupFilesContextKey !== context.key
+      || session.user !== user || activeId.value !== context.id || activeKind.value !== 'team') return;
+    groupFilesError.value = error instanceof Error && error.message ? error.message : '群文件加载失败';
   } finally {
-    if (activeId.value === id) groupFilesLoading.value = false;
+    if (seq === groupFilesRequestSeq) groupFilesLoading.value = false;
   }
 }
-watch([activeId, activeKind], loadGroupFiles);
+
+function retryGroupFiles() {
+  return loadGroupFiles(true);
+}
+
+watch([activeId, activeKind, () => session.user], () => {
+  const context = syncGroupFilesContext();
+  if (!context.key) return;
+  void loadGroupFiles();
+}, { immediate: true });
 
 async function downloadGroupFile(file: ImGroupFileResponse) {
   try {
@@ -1620,13 +1663,17 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- 群文件：有内容才出现，空分区不占位 -->
-      <section v-if="activeKind === 'team' && (groupFilesLoading || groupFiles.length)" class="im-group">
+      <!-- 群文件：成功为空时不占位；加载中/失败/有数据时展示 -->
+      <section v-if="activeKind === 'team' && (groupFilesLoading || groupFilesError || groupFiles.length)" class="im-group">
         <h4 class="im-group-title">文件<em v-if="groupFiles.length">{{ groupFiles.length }}</em></h4>
-        <div v-if="groupFilesLoading" class="im-files">
+        <div v-if="groupFilesError" class="im-files-error" role="alert">
+          <span>{{ groupFilesError }}</span>
+          <button type="button" :disabled="groupFilesLoading" @click="retryGroupFiles">{{ groupFilesLoading ? '重试中…' : '重试' }}</button>
+        </div>
+        <div v-if="groupFilesLoading && !groupFiles.length" class="im-files" :aria-busy="true">
           <span v-for="n in 3" :key="`file-skeleton-${n}`" class="im-skeleton im-skeleton-line" style="height: 40px" />
         </div>
-        <div v-else class="im-files">
+        <div v-else-if="groupFiles.length" class="im-files">
           <button
             v-for="f in groupFiles.slice(0, 4)" :key="String(f.attachmentRefId)" type="button"
             class="im-file-item" @click="downloadGroupFile(f)"

@@ -666,3 +666,29 @@
   color: var(--hw-muted);
   margin-left: 4px;
 }
+
+/* 群文件加载错误：可见、可重试，不与成功空状态混淆 */
+.im-files-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--hw-red-bg);
+  color: var(--hw-red);
+  font-size: 12px;
+}
+.im-files-error span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.im-files-error button {
+  flex: none;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.im-files-error button:disabled { opacity: 0.6; cursor: default; }
