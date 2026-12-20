@@ -12,6 +12,7 @@ const fixture = vi.hoisted(() => ({
   session: null as any,
   im: null as any,
   toast: null as any,
+  beforeUnmount: null as any,
   show: (...args: any[]) => fixture.toastShow?.(...args),
   toastShow: null as any,
 }));
@@ -19,7 +20,7 @@ const fixture = vi.hoisted(() => ({
 vi.mock('vue', async (original) => ({
   ...await original<typeof import('vue')>(),
   onMounted: vi.fn(),
-  onBeforeUnmount: vi.fn(),
+  onBeforeUnmount: vi.fn((hook: () => void) => { fixture.beforeUnmount = hook; }),
   onBeforeRouteLeave: vi.fn(),
   useSSRContext: () => ({ modules: new Set() }),
 }));
@@ -97,6 +98,7 @@ beforeEach(() => {
   vi.mocked(imApi.groupFiles).mockResolvedValue([] as any);
   fixture.toast = reactive({ value: '' });
   fixture.toastShow = vi.fn();
+  fixture.beforeUnmount = null;
   vi.stubGlobal('window', {});
 });
 afterEach(() => {
@@ -515,6 +517,71 @@ describe('群文件下载与凭证重试（任务点 D1）', () => {
     expect(downloadFile).toHaveBeenLastCalledWith('/api/employee/im/attachments/download/IMDLRETRY');
     expect(view.groupFileDownloadState(file).phase).toBe('started');
     expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledTimes(3);
+  });
+
+  it('A→B→A 返回原群后，旧票据成功晚到不影响新一次下载操作', async () => {
+    const file = groupFile('9007199254740993', '资料甲.txt');
+    const oldTicket = deferred<any>();
+    vi.mocked(imApi.createGroupFileDownloadTicket)
+      .mockReturnValueOnce(oldTicket.promise as any)
+      .mockResolvedValueOnce(ticket('NEW') as any);
+    const view = await readyFiles([file]);
+    const oldOperation = view.downloadGroupFile(file);
+    fixture.route.params.conversationId = '102';
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([] as any);
+    await flush();
+    fixture.route.params.conversationId = '101';
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([file] as any);
+    await flush();
+    await view.downloadGroupFile(file);
+    await flush();
+    oldTicket.resolve(ticket('OLD'));
+    await oldOperation;
+    await flush();
+    expect(downloadFile).toHaveBeenCalledTimes(1);
+    expect(downloadFile).toHaveBeenCalledWith('/api/employee/im/attachments/download/IMDLNEW');
+    expect(view.groupFileDownloadState(file).phase).toBe('started');
+  });
+
+  it('A→B→A 返回原群后，旧票据失败晚到不覆盖新操作状态与提示', async () => {
+    const file = groupFile('9007199254740993', '资料甲.txt');
+    const oldTicket = deferred<any>();
+    vi.mocked(imApi.createGroupFileDownloadTicket)
+      .mockReturnValueOnce(oldTicket.promise as any)
+      .mockResolvedValueOnce(ticket('NEW2') as any);
+    const view = await readyFiles([file]);
+    const oldOperation = view.downloadGroupFile(file);
+    fixture.route.params.conversationId = '102';
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([] as any);
+    await flush();
+    fixture.route.params.conversationId = '101';
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([file] as any);
+    await flush();
+    await view.downloadGroupFile(file);
+    await flush();
+    const toastCalls = fixture.toastShow.mock.calls.length;
+    oldTicket.reject(new Error('旧票据过期'));
+    await oldOperation;
+    await flush();
+    expect(view.groupFileDownloadState(file).phase).toBe('started');
+    expect(downloadFile).toHaveBeenCalledTimes(1);
+    expect(fixture.toastShow.mock.calls.length).toBe(toastCalls);
+  });
+
+  it('组件卸载后迟到的票据响应不再发起下载或改写状态', async () => {
+    const file = groupFile('9007199254740993', '资料甲.txt');
+    const pendingTicket = deferred<any>();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockReturnValueOnce(pendingTicket.promise as any);
+    const view = await readyFiles([file]);
+    const operation = view.downloadGroupFile(file);
+    expect(fixture.beforeUnmount).toBeTypeOf('function');
+    fixture.beforeUnmount();
+    pendingTicket.resolve(ticket('UNMOUNT'));
+    await operation;
+    await flush();
+    expect(downloadFile).not.toHaveBeenCalled();
+    expect(view.groupFileDownloadState(file)?.phase).toBe('pending');
+    expect(fixture.toastShow).not.toHaveBeenCalled();
   });
 
   it('浏览器启动只提示已发起，不宣称落盘完成；切群或切账号后忽略旧响应且不触发下载', async () => {

@@ -972,6 +972,8 @@ let groupFileDownloadSyncing = false;
 let groupFilesContextKey = '';
 let groupFilesRequestSeq = 0;
 let groupFileLifecycleId = 0;
+let groupFileDownloadOperationSeq = 0;
+const activeGroupFileDownloadOps = new Map<string, number>();
 
 function resetGroupFileScroll() {
   if (groupFilesListRef.value) groupFilesListRef.value.scrollTop = 0;
@@ -992,8 +994,13 @@ function stopGroupFileDownloadSync() {
   pendingGroupFileSync.clear();
 }
 
-function resetGroupFilesState() {
+function invalidateGroupFileOperations() {
   groupFileLifecycleId += 1;
+  activeGroupFileDownloadOps.clear();
+}
+
+function resetGroupFilesState() {
+  invalidateGroupFileOperations();
   groupFiles.value = [];
   groupFilesLoading.value = false;
   groupFilesError.value = '';
@@ -1223,12 +1230,14 @@ async function openGroupFileFolder(file: ImGroupFileResponse) {
   if (!desktop || !state || state.phase !== 'done' || !state.downloadId) return;
   const downloadId = state.downloadId;
   const contextKey = groupFilesContextKey;
+  const lifecycleId = groupFileLifecycleId;
   const context = await currentContext();
   if (!context) {
     showToast('下载记录不可用');
     return;
   }
-  if (groupFilesContextKey !== contextKey || groupFileDownloadState(file)?.downloadId !== downloadId) return;
+  if (groupFilesContextKey !== contextKey || groupFileLifecycleId !== lifecycleId
+    || groupFileDownloadState(file)?.downloadId !== downloadId) return;
   try {
     await desktop.openDownload(context, downloadId, true);
   } catch (error) {
@@ -1359,8 +1368,12 @@ async function downloadGroupFile(file: ImGroupFileResponse) {
   const contextKey = groupFilesContextKey;
   const lifecycleId = groupFileLifecycleId;
   if (!conversationId || activeKind.value !== 'team' || !user || !contextKey) return;
-  const sameContext = () => groupFileLifecycleId === lifecycleId && groupFilesContextKey === contextKey
-    && activeId.value === conversationId && activeKind.value === 'team' && session.user === user;
+  const operationId = ++groupFileDownloadOperationSeq;
+  activeGroupFileDownloadOps.set(key, operationId);
+  const sameContext = () => groupFileLifecycleId === lifecycleId
+    && activeGroupFileDownloadOps.get(key) === operationId
+    && groupFilesContextKey === contextKey && activeId.value === conversationId
+    && activeKind.value === 'team' && session.user === user;
   groupFileDownloads.value = { ...groupFileDownloads.value, [key]: { phase: 'pending' } };
   try {
     const ticket = await imApi.createGroupFileDownloadTicket(conversationId, file.attachmentRefId, 'ATTACHMENT');
@@ -1714,6 +1727,7 @@ onBeforeUnmount(() => {
   saveScrollPosition();
   releaseGroupFilePreview();
   stopGroupFileDownloadSync();
+  invalidateGroupFileOperations();
   resizeCleanup?.();
 });
 </script>
