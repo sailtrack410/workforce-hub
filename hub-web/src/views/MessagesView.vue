@@ -969,11 +969,15 @@ interface GroupFileDownloadQuery {
   contextKey: string;
   conversationId: string;
   user: typeof session.user;
+  cancelled: Promise<{ kind: 'cancelled' }>;
+  cancel: () => void;
+  timeoutTimer?: ReturnType<typeof setTimeout>;
 }
 const pendingGroupFileSync = new Map<string, GroupFileDownloadTarget>();
 const activeGroupFileDownloadQueries = new Map<string, GroupFileDownloadQuery>();
 const GROUP_FILE_DOWNLOAD_POLL_MS = 800;
 const GROUP_FILE_DOWNLOAD_RECORD_WAIT_MS = 15_000;
+const GROUP_FILE_DOWNLOAD_QUERY_TIMEOUT_MS = 15_000;
 const GROUP_FILE_DOWNLOAD_QUERY_MAX_ERRORS = 3;
 let groupFileDownloadTimer: ReturnType<typeof setTimeout> | undefined;
 let groupFilesContextKey = '';
@@ -1003,6 +1007,13 @@ function stopGroupFileDownloadTimer() {
 function stopGroupFileDownloadSync() {
   stopGroupFileDownloadTimer();
   pendingGroupFileSync.clear();
+  for (const query of activeGroupFileDownloadQueries.values()) {
+    if (query.timeoutTimer !== undefined) {
+      clearTimeout(query.timeoutTimer);
+      query.timeoutTimer = undefined;
+    }
+    query.cancel();
+  }
   activeGroupFileDownloadQueries.clear();
 }
 
@@ -1290,21 +1301,38 @@ async function runGroupFileDownloadQuery(query: GroupFileDownloadQuery, desktop:
     && groupFilesContextKey === query.contextKey
     && activeId.value === query.conversationId
     && session.user === query.user;
+  let resolveTimeout!: (value: { kind: 'timeout' }) => void;
+  const timeout = new Promise<{ kind: 'timeout' }>((resolve) => { resolveTimeout = resolve; });
+  query.timeoutTimer = setTimeout(() => resolveTimeout({ kind: 'timeout' }), GROUP_FILE_DOWNLOAD_QUERY_TIMEOUT_MS);
   try {
-    let rows: any[] | null = null;
-    try {
-      rows = await desktop.downloads(target.context);
-    } catch {
-      rows = null;
+    const result = await Promise.race([
+      desktop.downloads(target.context).then(
+        (rows) => ({ kind: 'rows' as const, rows }),
+        () => ({ kind: 'error' as const }),
+      ),
+      timeout,
+      query.cancelled,
+    ]);
+    if (query.timeoutTimer !== undefined) {
+      clearTimeout(query.timeoutTimer);
+      query.timeoutTimer = undefined;
     }
-    if (!sameQuery()) return;
-    if (!Array.isArray(rows)) {
+    if (!sameQuery() || result.kind === 'cancelled') return;
+    if (result.kind === 'timeout') {
+      if (target.downloadId) return;
+      if (Date.now() - target.startedAt >= GROUP_FILE_DOWNLOAD_RECORD_WAIT_MS) {
+        failGroupFileDownloadTarget(target, '下载状态查询超时，请重试');
+      }
+      return;
+    }
+    if (result.kind === 'error' || !Array.isArray(result.rows)) {
       target.errorCount += 1;
       if (target.errorCount >= GROUP_FILE_DOWNLOAD_QUERY_MAX_ERRORS) {
         failGroupFileDownloadTarget(target, '下载状态查询失败，请重试');
       }
       return;
     }
+    const rows = result.rows;
     target.errorCount = 0;
     const current = target.downloadId
       ? rows.find((row: any) => row && String(row.id) === target.downloadId)
@@ -1333,8 +1361,13 @@ async function runGroupFileDownloadQuery(query: GroupFileDownloadQuery, desktop:
       groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'started', downloadId } };
     }
   } finally {
+    if (query.timeoutTimer !== undefined) {
+      clearTimeout(query.timeoutTimer);
+      query.timeoutTimer = undefined;
+    }
     if (activeGroupFileDownloadQueries.get(target.key) === query) activeGroupFileDownloadQueries.delete(target.key);
     if (pendingGroupFileSync.size === 0) stopGroupFileDownloadTimer();
+    else if (groupFileDownloadTimer === undefined) scheduleGroupFileDownloadSync();
   }
 }
 
@@ -1351,12 +1384,16 @@ function syncGroupFileDownloads() {
       pendingGroupFileSync.delete(target.key);
       continue;
     }
+    let cancel!: () => void;
+    const cancelled = new Promise<{ kind: 'cancelled' }>((resolve) => { cancel = () => resolve({ kind: 'cancelled' }); });
     const query: GroupFileDownloadQuery = {
       target,
       lifecycleId: groupFileLifecycleId,
       contextKey: groupFilesContextKey,
       conversationId: activeId.value,
       user: session.user,
+      cancelled,
+      cancel,
     };
     activeGroupFileDownloadQueries.set(target.key, query);
     void runGroupFileDownloadQuery(query, desktop);

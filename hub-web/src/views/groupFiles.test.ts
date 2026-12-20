@@ -927,6 +927,105 @@ describe('桌面端下载记录关联与打开所在文件夹（任务点 D2）'
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('轮询查询一直未返回时可以退出等待，且不阻塞下一次下载', async () => {
+    const desktop = desktopStub();
+    const target = file();
+    const waiting = deferred<any[]>();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValue(localTicket as any);
+    const another = groupFile('9007199254740994', '另一份.txt');
+    const view = await openFiles([target, another]);
+    await settleDesktop();
+    desktop.downloads.mockResolvedValueOnce([]).mockReturnValueOnce(waiting.promise);
+    await view.downloadGroupFile(target);
+    await settleDesktop();
+    await vi.advanceTimersByTimeAsync(120000);
+    const busy = view.groupFileDownloadBusy(target);
+    const phase = view.groupFileDownloadState(target).phase;
+
+    await view.downloadGroupFile(another);
+    desktop.rows.push({ id: 'other-done', direction: 'download', attachmentRefId: another.attachmentRefId, status: 'done', createdAt: Date.now() });
+    await vi.advanceTimersByTimeAsync(2400);
+    await settleDesktop();
+    const otherPhase = view.groupFileDownloadState(another).phase;
+    waiting.resolve([]);
+    await settleDesktop();
+    expect({ phase, busy, otherPhase }).toEqual({ phase: 'failed', busy: false, otherPhase: 'done' });
+    expect(view.groupFileDownloadState(target).phase).toBe('failed');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('单个文件查询挂起时不阻塞其他文件完成，查询超时不自动重复发起下载', async () => {
+    const desktop = desktopStub();
+    const target = file();
+    const another = groupFile('9007199254740994', '另一份.txt');
+    const late = deferred<any[]>();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValue(localTicket as any);
+    const view = await openFiles([target, another]);
+    await settleDesktop();
+    desktop.downloads.mockResolvedValueOnce([]).mockReturnValueOnce(late.promise);
+    await view.downloadGroupFile(target);
+    await settleDesktop();
+    expect(view.groupFileDownloadBusy(target)).toBe(true);
+
+    await view.downloadGroupFile(another);
+    await settleDesktop();
+    desktop.rows.push({ id: 'b-done', direction: 'download', attachmentRefId: another.attachmentRefId, status: 'done', createdAt: Date.now() });
+    await vi.advanceTimersByTimeAsync(1600);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(another)).toMatchObject({ phase: 'done', downloadId: 'b-done' });
+    expect(view.groupFileDownloadState(target).phase).toBe('started');
+    expect(view.groupFileDownloadBusy(target)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(14000);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(target)).toMatchObject({ phase: 'failed', error: '下载状态查询超时，请重试' });
+    expect(view.groupFileDownloadBusy(target)).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    late.resolve([{ id: 'a-late-done', direction: 'download', attachmentRefId: target.attachmentRefId, status: 'done', createdAt: Date.now() }]);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(target).phase).toBe('failed');
+    expect(view.canOpenGroupFileLocation(target)).toBe(false);
+    expect(desktop.download).toHaveBeenCalledTimes(2);
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledTimes(2);
+  });
+
+  it('已创建下载任务的查询超时不误杀进行中或暂停任务，迟到结果不覆盖状态', async () => {
+    const desktop = desktopStub();
+    const target = file();
+    const late = deferred<any[]>();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValue(localTicket as any);
+    const view = await openFiles([target]);
+    await settleDesktop();
+    desktop.downloads
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: 'big', direction: 'download', attachmentRefId: target.attachmentRefId, status: 'pending', createdAt: 1 }])
+      .mockReturnValueOnce(late.promise);
+    await view.downloadGroupFile(target);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(target)).toMatchObject({ phase: 'started', downloadId: 'big' });
+    desktop.rows.push({ id: 'big', direction: 'download', attachmentRefId: target.attachmentRefId, status: 'pending', createdAt: 1 });
+
+    await vi.advanceTimersByTimeAsync(900);
+    await settleDesktop();
+    await vi.advanceTimersByTimeAsync(15500);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(target)).toMatchObject({ phase: 'started', downloadId: 'big' });
+    expect(view.groupFileDownloadBusy(target)).toBe(true);
+    expect(view.canOpenGroupFileLocation(target)).toBe(false);
+    expect(fixture.toastShow).not.toHaveBeenCalledWith('下载状态查询超时，请重试');
+
+    desktop.rows[0].status = 'paused';
+    await vi.advanceTimersByTimeAsync(16000);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(target)).toMatchObject({ phase: 'started', downloadId: 'big' });
+    expect(view.groupFileDownloadBusy(target)).toBe(true);
+    view.stopGroupFileDownloadSync();
+    expect(vi.getTimerCount()).toBe(0);
+    late.resolve([{ id: 'late-done', direction: 'download', attachmentRefId: target.attachmentRefId, status: 'failed', createdAt: 2 }]);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(target)).toMatchObject({ phase: 'started', downloadId: 'big' });
+  });
+
   it('切换账号清空下载关联，不能打开原账号下载记录', async () => {
     const desktop = desktopStub();
     const target = file();
