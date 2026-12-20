@@ -10,7 +10,7 @@ import { useRoute, useRouter } from 'vue-router';
 import {
   AtSign, BellOff, BookUser, Check, ChevronDown, ChevronRight, Cloud, FileText,
   Image, LogOut, MessageSquare, MoreHorizontal,
-  PanelRightClose, PanelRightOpen, Paperclip, Pin, Plus, Search, Send,
+  PanelRightClose, PanelRightOpen, Paperclip, Pin, Plus, RefreshCw, Search, Send,
   Trash2, UsersRound, X, Zap,
 } from 'lucide-vue-next';
 import HubAvatar from '@/components/base/HubAvatar.vue';
@@ -26,6 +26,7 @@ import { useSessionStore } from '@/stores/session';
 import { useImStore, kindOf, lastMessageText } from '@/stores/im';
 import { getMessageScroll, saveMessageScroll, loadMessageScroll } from '@/stores/messageScroll';
 import { uploadImAttachment } from '@/composables/useUpload';
+import { formatSize } from '@/services/drive';
 import { downloadFile } from '@/services/download';
 import { currentContext, localStatus } from '@/services/localData';
 import { agentApi, contactsApi, fileApi, imApi } from '@/api';
@@ -928,6 +929,8 @@ const groupFiles = ref<ImGroupFileResponse[]>([]);
 const groupFilesLoading = ref(false);
 const groupFilesError = ref('');
 const groupFilesLoaded = ref(false);
+const groupFilesDialogOpen = ref(false);
+const groupFilesDialogTrigger = ref<HTMLElement | null>(null);
 let groupFilesContextKey = '';
 let groupFilesRequestSeq = 0;
 
@@ -936,6 +939,7 @@ function resetGroupFilesState() {
   groupFilesLoading.value = false;
   groupFilesError.value = '';
   groupFilesLoaded.value = false;
+  groupFilesDialogOpen.value = false;
 }
 
 function groupFileContext() {
@@ -981,6 +985,26 @@ function retryGroupFiles() {
   return loadGroupFiles(true);
 }
 
+function openGroupFilesDialog() {
+  if (!groupFiles.value.length) return;
+  groupFilesDialogOpen.value = true;
+}
+
+async function closeGroupFilesDialog() {
+  if (!groupFilesDialogOpen.value) return;
+  groupFilesDialogOpen.value = false;
+  await nextTick();
+  groupFilesDialogTrigger.value?.focus?.();
+}
+
+function refreshGroupFiles() {
+  return loadGroupFiles(true);
+}
+
+function groupFileTime(value?: string | null) {
+  return value ? value.slice(0, 16).replace('T', ' ') : '—';
+}
+
 watch([activeId, activeKind, () => session.user], () => {
   const context = syncGroupFilesContext();
   if (!context.key) return;
@@ -995,12 +1019,6 @@ async function downloadGroupFile(file: ImGroupFileResponse) {
   } catch (error) {
     showToast(error instanceof Error ? error.message : '下载失败');
   }
-}
-function formatSize(bytes?: number | null) {
-  if (!bytes) return '';
-  if (bytes < 1024) return `${bytes}B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
 }
 
 /* ---------- 批次④：查看全部成员 ---------- */
@@ -1665,7 +1683,10 @@ onBeforeUnmount(() => {
 
       <!-- 群文件：成功为空时不占位；加载中/失败/有数据时展示 -->
       <section v-if="activeKind === 'team' && (groupFilesLoading || groupFilesError || groupFiles.length)" class="im-group">
-        <h4 class="im-group-title">文件<em v-if="groupFiles.length">{{ groupFiles.length }}</em></h4>
+        <div class="im-group-head">
+          <h4 class="im-group-title">文件<em v-if="groupFiles.length">{{ groupFiles.length }}</em></h4>
+          <button v-if="groupFiles.length" ref="groupFilesDialogTrigger" type="button" class="im-group-link" @click="openGroupFilesDialog">查看全部</button>
+        </div>
         <div v-if="groupFilesError" class="im-files-error" role="alert">
           <span>{{ groupFilesError }}</span>
           <button type="button" :disabled="groupFilesLoading" @click="retryGroupFiles">{{ groupFilesLoading ? '重试中…' : '重试' }}</button>
@@ -1940,6 +1961,46 @@ onBeforeUnmount(() => {
           <HubButton variant="danger" :disabled="leaveConfirming" @click="leaveActiveGroup">
             {{ leaveConfirming ? '退出中…' : '确认退出' }}
           </HubButton>
+        </footer>
+      </div>
+    </HubDialog>
+
+    <!-- 群文件完整列表 -->
+    <HubDialog v-if="groupFilesDialogOpen" title-id="im-group-files-title" @close="closeGroupFilesDialog">
+      <div class="im-dialog im-group-files-dialog">
+        <header class="im-dialog-head">
+          <h2 id="im-group-files-title">群文件<em v-if="groupFiles.length" class="im-group-files-total">{{ groupFiles.length }}</em></h2>
+          <div class="im-dialog-head-actions">
+            <button type="button" class="im-icon-btn" aria-label="刷新群文件" title="刷新群文件" :disabled="groupFilesLoading" @click="refreshGroupFiles">
+              <RefreshCw :size="15" :stroke-width="2" :class="{ 'im-group-files-spinning': groupFilesLoading }" />
+            </button>
+            <button type="button" class="im-icon-btn" aria-label="关闭群文件列表" title="关闭群文件列表" @click="closeGroupFilesDialog">
+              <X :size="15" />
+            </button>
+          </div>
+        </header>
+        <div v-if="groupFilesError" class="im-files-error" role="alert">
+          <span>{{ groupFilesError }}</span>
+          <button type="button" :disabled="groupFilesLoading" @click="retryGroupFiles">{{ groupFilesLoading ? '重试中…' : '重试' }}</button>
+        </div>
+        <div class="im-group-files-body">
+          <p v-if="groupFilesLoading && !groupFiles.length" class="im-group-files-state" role="status">正在加载群文件…</p>
+          <p v-else-if="!groupFilesLoading && !groupFiles.length && !groupFilesError" class="im-group-files-state">暂无群文件</p>
+          <div v-else-if="groupFiles.length" class="im-group-files-list">
+            <div v-for="f in groupFiles" :key="String(f.attachmentRefId)" class="im-group-file-row">
+              <span class="im-file-icon"><FileText :size="15" :stroke-width="2" /></span>
+              <div class="im-group-file-main">
+                <strong :title="f.displayName">{{ f.displayName || '未命名文件' }}</strong>
+                <small>{{ formatSize(f.fileSize) }} · {{ f.uploaderName || '—' }} · {{ groupFileTime(f.createdAt) }}</small>
+              </div>
+              <div class="im-group-file-actions">
+                <button type="button" class="im-group-file-btn" @click="downloadGroupFile(f)">下载</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <footer class="im-dialog-foot">
+          <HubButton size="sm" @click="closeGroupFilesDialog">关闭</HubButton>
         </footer>
       </div>
     </HubDialog>
