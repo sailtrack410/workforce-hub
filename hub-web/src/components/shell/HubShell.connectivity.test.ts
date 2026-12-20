@@ -25,7 +25,7 @@ vi.mock('vue-router', () => ({
   useRoute: () => ({ path: '/messages' }), useRouter: () => ({ replace: fixture.replace }),
 }));
 vi.mock('@/stores/session', () => ({ useSessionStore: () => fixture.session }));
-vi.mock('@/stores/im', () => ({ useImStore: () => ({ conversations: [], loadConversations: async () => undefined }) }));
+vi.mock('@/stores/im', () => ({ useImStore: () => ({ conversations: [], loadConversations: async () => undefined, ensureConversationsLoaded: async () => undefined }) }));
 vi.mock('@/composables/useToast', () => ({ useToast: () => ({ message: '', show: () => undefined }) }));
 vi.mock('@/composables/useImSocket', () => ({ useImSocket: () => ({ connect() {}, close() {} }) }));
 vi.mock('@/composables/useDesktopNotifications', () => ({
