@@ -6,6 +6,7 @@ import { computed, onMounted, ref } from 'vue';
 import { Search } from 'lucide-vue-next';
 import { useRouter } from 'vue-router';
 import { contactsApi, orgApi } from '@/api';
+import { useSessionStore } from '@/stores/session';
 import type { OrgUserSummaryResponse } from '@/api/types';
 import { useToast } from '@/composables/useToast';
 import HubAvatar from '@/components/base/HubAvatar.vue';
@@ -15,6 +16,7 @@ import HubEmpty from '@/components/base/HubEmpty.vue';
 import HubToast from '@/components/base/HubToast.vue';
 
 const router = useRouter();
+const session = useSessionStore();
 const { message: toastMessage, show: showToast } = useToast();
 
 const keyword = ref('');
@@ -36,6 +38,7 @@ const categories = [
 async function load() {
   loading.value = true;
   loadFailed.value = false;
+  const user = session.user;
   const [colleaguesRes, managerRes, subordinatesRes, friendsRes] = await Promise.allSettled([
     orgApi.colleagues(),
     orgApi.manager(),
@@ -46,6 +49,11 @@ async function load() {
   manager.value = managerRes.status === 'fulfilled' ? managerRes.value : null;
   subordinates.value = subordinatesRes.status === 'fulfilled' ? subordinatesRes.value : [];
   friends.value = friendsRes.status === 'fulfilled' ? friendsRes.value : [];
+  if (user && session.user === user) {
+    if (colleaguesRes.status === 'fulfilled') session.colleagues = colleaguesRes.value;
+    if (managerRes.status === 'fulfilled') session.manager = managerRes.value;
+    if (subordinatesRes.status === 'fulfilled') session.subordinates = subordinatesRes.value;
+  }
   loadFailed.value = colleaguesRes.status === 'rejected';
   if (loadFailed.value) showToast('通讯录加载失败，请稍后重试');
   loading.value = false;

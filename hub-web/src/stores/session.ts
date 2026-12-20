@@ -33,6 +33,7 @@ export const useSessionStore = defineStore('hw-session', {
     orgProfilePromise: null as Promise<void> | null,
     orgProfileSeq: 0,
     orgProfileUserId: '',
+    orgProfileFromCache: false,
   }),
   getters: {
     isAuthenticated: (state) => state.user !== null,
@@ -94,6 +95,7 @@ export const useSessionStore = defineStore('hw-session', {
       this.orgProfileReady = false;
       this.orgProfilePromise = null;
       this.orgProfileUserId = '';
+      this.orgProfileFromCache = false;
       this.orgProfileSeq += 1;
       this.initialized = true;
       return result;
@@ -115,6 +117,7 @@ export const useSessionStore = defineStore('hw-session', {
       this.orgProfileReady = false;
       this.orgProfilePromise = null;
       this.orgProfileUserId = '';
+      this.orgProfileFromCache = false;
       this.orgProfileSeq += 1;
       Object.assign(localStatus, { offline: false, cachedAt: 0, pending: 0, conflicts: 0, error: '' });
     },
@@ -123,6 +126,8 @@ export const useSessionStore = defineStore('hw-session', {
       const userId = String(this.user.userId);
       if (this.orgProfileReady && this.orgProfileUserId === userId) return Promise.resolve();
       if (this.orgProfilePromise && this.orgProfileUserId === userId) return this.orgProfilePromise;
+      // 离线缓存只供当前展示，不冒充已校验的在线资料。
+      if (this.orgProfileFromCache && this.orgProfileUserId === userId && localStatus.offline) return Promise.resolve();
       return this.loadOrgProfile();
     },
     loadOrgProfile() {
@@ -132,6 +137,7 @@ export const useSessionStore = defineStore('hw-session', {
       const run = ++this.orgProfileSeq;
       const userId = String(user.userId);
       this.orgProfileReady = false;
+      this.orgProfileFromCache = false;
       this.orgProfileUserId = userId;
       let failed = false;
       const task = (async () => {
@@ -150,7 +156,10 @@ export const useSessionStore = defineStore('hw-session', {
         this.subordinates = subordinates;
         this.colleagues = colleagues;
         this.personalization = personalization;
-        if (!failed) this.orgProfileReady = true;
+        if (!failed) {
+          if (localStatus.offline) this.orgProfileFromCache = true;
+          else this.orgProfileReady = true;
+        }
       })();
       const promise = task.finally(() => {
         if (this.orgProfilePromise === promise) this.orgProfilePromise = null;

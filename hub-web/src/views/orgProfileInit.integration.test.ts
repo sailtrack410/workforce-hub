@@ -5,8 +5,10 @@ import { createMemoryHistory, createRouter } from 'vue-router';
 import App from '@/App.vue';
 import AuthView from './AuthView.vue';
 import MessagesView from './MessagesView.vue';
+import ContactsView from './ContactsView.vue';
 import { useSessionStore } from '@/stores/session';
 import { useImStore } from '@/stores/im';
+import { localStatus } from '@/services/localData';
 import { imApi, orgApi, contactsApi, authApi, notificationApi } from '@/api';
 
 vi.mock('vue', async (original) => {
@@ -132,6 +134,19 @@ function stubBrowser() {
   };
   harness.timers.clear();
   harness.timerSeq = 0;
+  const windowListeners = new Map<string, Set<(event: any) => void>>();
+  const addEventListener = vi.fn((type: string, listener: (event: any) => void) => {
+    let set = windowListeners.get(type);
+    if (!set) { set = new Set(); windowListeners.set(type, set); }
+    set.add(listener);
+  });
+  const removeEventListener = vi.fn((type: string, listener: (event: any) => void) => {
+    windowListeners.get(type)?.delete(listener);
+  });
+  const dispatchEvent = vi.fn((event: { type: string }) => {
+    for (const listener of [...(windowListeners.get(event.type) ?? [])]) listener(event);
+    return true;
+  });
   const workforceDesktop = {
     cacheContext: vi.fn(async () => null),
     readDraft: vi.fn(async () => null),
@@ -156,7 +171,7 @@ function stubBrowser() {
     }),
     clearTimeout: vi.fn((id: number) => { harness.timers.delete(id); }),
     setInterval: vi.fn(() => 1), clearInterval: vi.fn(),
-    addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    addEventListener, removeEventListener, dispatchEvent,
     matchMedia: vi.fn(() => ({ matches: false, addEventListener: vi.fn() })),
     location: { protocol: 'http:' }, innerWidth: 1280, innerHeight: 900, open: vi.fn(),
   });
@@ -222,6 +237,7 @@ function mountRouter(path: string) {
       { path: '/register', name: 'register', component: AuthView },
       { path: '/messages', name: 'messages', component: MessagesView },
       { path: '/messages/:conversationId', name: 'messages-detail', component: MessagesView },
+      { path: '/contacts', name: 'contacts', component: ContactsView },
       { path: '/workbench', name: 'workbench', component: placeholder('workbench') },
       { path: '/profile', name: 'profile', component: placeholder('profile') },
       { path: '/settings', name: 'settings', component: placeholder('settings') },
@@ -261,6 +277,31 @@ async function clickButton(container: TestNode, text: string) {
   else throw new Error(`button click handler missing: ${text}`);
   await flushUi();
 }
+async function clickWhere(container: TestNode, find: (item: TestNode) => boolean, label: string) {
+  const button = elements(container).find((item) => item.type === 'button' && find(item));
+  if (!button) throw new Error(`button not found: ${label}`);
+  if (typeof button.props.onClick === 'function') button.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  else throw new Error(`button click handler missing: ${label}`);
+  await flushUi();
+}
+function dialogByTitle(container: TestNode, title: string): TestNode {
+  const heading = elements(container).find((item) => item.type === 'h2' && collectText(item).trim() === title);
+  let node = heading?.parent ?? null;
+  while (node && !hasClass(node, 'im-dialog')) node = node.parent;
+  if (!node) throw new Error(`dialog not found: ${title}`);
+  return node;
+}
+function candidateNames(dialog: TestNode): string[] {
+  return elements(dialog).filter((item) => item.type === 'button' && hasClass(item, 'im-member-row')).map((item) => collectText(item).trim());
+}
+async function clickInDialog(container: TestNode, title: string, find: (item: TestNode) => boolean, label: string) {
+  const dialog = dialogByTitle(container, title);
+  const button = elements(dialog).find((item) => item.type === 'button' && find(item));
+  if (!button) throw new Error(`dialog button not found: ${label}`);
+  if (typeof button.props.onClick === 'function') button.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  else throw new Error(`dialog button click handler missing: ${label}`);
+  await flushUi();
+}
 async function submitLoginForm(container: TestNode) {
   const form = elements(container).find((item) => item.type === 'form' && hasClass(item, 'login-fields'));
   if (!form) throw new Error('login form not found');
@@ -272,6 +313,7 @@ async function submitLoginForm(container: TestNode) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  Object.assign(localStatus, { offline: false, cachedAt: 0, pending: 0, conflicts: 0, error: '', suspended: false });
   vi.stubGlobal('IntersectionObserver', undefined);
   stubBrowser();
   vi.mocked(authApi.me).mockRejectedValueOnce(new Error('unauthenticated')).mockResolvedValue(userFixture as any);
@@ -373,5 +415,124 @@ describe('真实登录/首屏视图组织资料初始化去重', () => {
     expect(session.personalization?.displayName).toBe('资料甲昵称');
     expect(hasMessageInput(container)).toBe(true);
     expect(orgCalls()).toEqual({ profile: 1, manager: 1, subordinates: 1, colleagues: 1, preferences: 1 });
+  });
+
+  it('登录首屏初始化后通讯录更新并返回消息页，新建会话与添加群成员候选同步增删成员', async () => {
+    const keep = { userId: '13', realName: '保留成员', primaryDeptName: '研发部', positionName: '工程师' };
+    const removed = { userId: '12', realName: '已移除成员', primaryDeptName: '研发部', positionName: '工程师' };
+    const added = { userId: '14', realName: '新加入成员', primaryDeptName: '产品部', positionName: '产品经理' };
+    vi.mocked(orgApi.colleagues).mockReset().mockResolvedValueOnce([keep, removed] as any).mockResolvedValue([keep, added] as any);
+    vi.mocked(orgApi.manager).mockReset().mockResolvedValue(null as any);
+    vi.mocked(orgApi.subordinates).mockReset().mockResolvedValue([] as any);
+    const groupConversation = { conversationId: '103', conversationType: 'GROUP', title: '项目群', unreadCount: 0 };
+    vi.mocked(imApi.conversations).mockResolvedValue([
+      groupConversation,
+      { conversationId: '101', conversationType: 'PRIVATE', title: '旧同事', unreadCount: 0 },
+    ] as any);
+    vi.mocked(imApi.detail).mockImplementation(async (id: any) => String(id) === '103' ? ({
+      conversation: groupConversation,
+      members: [
+        { memberId: '1', memberType: 'USER', displayName: 'Fixture' },
+        { memberId: '13', memberType: 'USER', displayName: '保留成员' },
+      ],
+      groupProfile: { conversationId: '103', title: '项目群', groupType: 'NORMAL', ownerUserId: '1', status: 'ACTIVE', currentMemberRole: 'OWNER' },
+    } as any) : ({
+      conversation: { conversationId: String(id), conversationType: 'PRIVATE', title: '旧同事', unreadCount: 0 },
+      members: [],
+    } as any));
+
+    const { router, container, session } = await mountApp('/login');
+    await submitLogin(container);
+    await vi.waitFor(() => expect(orgCalls()).toEqual({ profile: 1, manager: 1, subordinates: 1, colleagues: 1, preferences: 1 }));
+    runTimer(280);
+    await vi.waitFor(() => expect(router.currentRoute.value.path.startsWith('/messages')).toBe(true));
+    await vi.waitFor(() => expect(hasMessageInput(container)).toBe(true));
+    await vi.waitFor(() => expect(session.colleagues.map((u) => u.realName)).toEqual(['保留成员', '已移除成员']));
+    await settle();
+
+    await router.push('/contacts');
+    await vi.waitFor(() => expect(orgApi.colleagues).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(contactsApi.listFriends).toHaveBeenCalled());
+    await settle();
+    await router.push('/messages');
+    await vi.waitFor(() => expect(router.currentRoute.value.path.startsWith('/messages')).toBe(true));
+    await vi.waitFor(() => expect(hasMessageInput(container)).toBe(true));
+    await settle();
+    expect(session.contacts.some((c) => String(c.userId) === '14')).toBe(true);
+    expect(session.contacts.some((c) => String(c.userId) === '12')).toBe(false);
+
+    await clickWhere(container, (item) => item.props['aria-label'] === '从通讯录发起会话', '从通讯录发起会话');
+    await vi.waitFor(() => expect(elements(container).some((item) => item.type === 'h2' && collectText(item).trim() === '新建私聊')).toBe(true));
+    const createNames = candidateNames(dialogByTitle(container, '新建私聊'));
+    expect(createNames.some((name) => name.includes('新加入成员'))).toBe(true);
+    expect(createNames.some((name) => name.includes('已移除成员'))).toBe(false);
+    await clickInDialog(container, '新建私聊', (item) => item.props['aria-label'] === '关闭', '关闭新建会话');
+
+    await clickWhere(container, (item) => item.props['aria-label'] === '面板切换', '面板切换');
+    await clickWhere(container, (item) => hasClass(item, 'im-row-item') && collectText(item).includes('群管理'), '群管理');
+    await vi.waitFor(() => expect(elements(container).some((item) => item.type === 'h2' && collectText(item).trim() === '群管理')).toBe(true));
+    await clickInDialog(container, '群管理', (item) => collectText(item).includes('成员（'), '成员 Tab');
+    await clickInDialog(container, '群管理', (item) => collectText(item).trim() === '添加成员', '添加成员');
+    await vi.waitFor(() => expect(elements(container).some((item) => item.type === 'h2' && collectText(item).trim() === '添加群成员')).toBe(true));
+    const addNames = candidateNames(dialogByTitle(container, '添加群成员'));
+    expect(addNames.some((name) => name.includes('新加入成员'))).toBe(true);
+    expect(addNames.some((name) => name.includes('已移除成员'))).toBe(false);
+    expect(orgCalls()).toEqual({ profile: 1, manager: 2, subordinates: 2, colleagues: 2, preferences: 1 });
+  });
+
+  it('离线缓存资料不视为最新在线资料，恢复联网后重新进入消息页刷新在线资料与新头像', async () => {
+    const oldProfile = { ...profileFixture, realName: '旧资料', avatarAttachmentRefId: 'avatar-old' };
+    const newProfile = { ...profileFixture, realName: '新资料', avatarAttachmentRefId: 'avatar-new' };
+    vi.mocked(orgApi.profile).mockReset().mockResolvedValueOnce(oldProfile as any).mockResolvedValue(newProfile as any);
+    vi.mocked(orgApi.manager).mockReset().mockResolvedValueOnce(managerFixture as any).mockResolvedValue(managerFixture as any);
+    vi.mocked(orgApi.subordinates).mockReset().mockResolvedValueOnce([] as any).mockResolvedValue([] as any);
+    vi.mocked(orgApi.colleagues).mockReset().mockResolvedValueOnce([colleagueFixture] as any).mockResolvedValue([colleagueFixture] as any);
+    vi.mocked(orgApi.preferences).mockReset().mockResolvedValueOnce({ displayName: '旧昵称' } as any).mockResolvedValue({ displayName: '新昵称' } as any);
+    vi.mocked(authApi.me).mockReset().mockRejectedValue(new TypeError('offline'));
+    const desktop = (window as any).workforceDesktop;
+    desktop.bindCacheAccount.mockResolvedValue({ user: userFixture, offline: true });
+    desktop.checkCacheConnectivity.mockResolvedValue({ user: userFixture, offline: true });
+    localStatus.offline = true;
+
+    const { container, session, router } = await mountApp('/messages');
+    await vi.waitFor(() => expect(orgCalls()).toEqual({ profile: 1, manager: 1, subordinates: 1, colleagues: 1, preferences: 1 }));
+    await vi.waitFor(() => expect(session.profile?.avatarAttachmentRefId).toBe('avatar-old'));
+    await settle();
+    expect(session.profile?.realName).toBe('旧资料');
+    expect(localStatus.offline).toBe(true);
+
+    desktop.checkCacheConnectivity.mockResolvedValue({ user: userFixture, offline: false });
+    localStatus.offline = false;
+    await router.push('/workbench');
+    await router.push('/messages');
+    await vi.waitFor(() => expect(orgCalls()).toEqual({ profile: 2, manager: 2, subordinates: 2, colleagues: 2, preferences: 2 }));
+    await vi.waitFor(() => expect(session.profile?.avatarAttachmentRefId).toBe('avatar-new'));
+    expect(session.profile?.realName).toBe('新资料');
+    expect(session.personalization?.displayName).toBe('新昵称');
+    await vi.waitFor(() => expect(hasMessageInput(container)).toBe(true));
+  });
+
+  it('离线核验恢复在线事件后重新获取在线组织资料', async () => {
+    const oldProfile = { ...profileFixture, realName: '旧资料', avatarAttachmentRefId: 'avatar-old' };
+    const newProfile = { ...profileFixture, realName: '新资料', avatarAttachmentRefId: 'avatar-new' };
+    vi.mocked(orgApi.profile).mockReset().mockResolvedValueOnce(oldProfile as any).mockResolvedValue(newProfile as any);
+    vi.mocked(orgApi.manager).mockReset().mockResolvedValue(managerFixture as any);
+    vi.mocked(orgApi.subordinates).mockReset().mockResolvedValue([] as any);
+    vi.mocked(orgApi.colleagues).mockReset().mockResolvedValue([colleagueFixture] as any);
+    vi.mocked(orgApi.preferences).mockReset().mockResolvedValue({ displayName: '新昵称' } as any);
+    vi.mocked(authApi.me).mockReset().mockRejectedValue(new TypeError('offline'));
+    const desktop = (window as any).workforceDesktop;
+    desktop.bindCacheAccount.mockResolvedValue({ user: userFixture, offline: true });
+    desktop.checkCacheConnectivity.mockResolvedValue({ user: userFixture, offline: true });
+    localStatus.offline = true;
+
+    const { session } = await mountApp('/messages');
+    await vi.waitFor(() => expect(orgCalls()).toEqual({ profile: 1, manager: 1, subordinates: 1, colleagues: 1, preferences: 1 }));
+    await vi.waitFor(() => expect(session.profile?.avatarAttachmentRefId).toBe('avatar-old'));
+    desktop.checkCacheConnectivity.mockResolvedValue({ user: userFixture, offline: false });
+    (window as any).dispatchEvent({ type: 'online' });
+    await vi.waitFor(() => expect(orgCalls()).toEqual({ profile: 2, manager: 2, subordinates: 2, colleagues: 2, preferences: 2 }));
+    await vi.waitFor(() => expect(session.profile?.avatarAttachmentRefId).toBe('avatar-new'));
+    expect(session.personalization?.displayName).toBe('新昵称');
   });
 });

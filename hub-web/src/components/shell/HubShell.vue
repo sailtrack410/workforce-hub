@@ -177,7 +177,10 @@ async function runConnectivityChecks() {
       applyingConnectivity = true;
       localStatus.offline = result.offline;
       applyingConnectivity = false;
-      if (!result.offline) void syncPending().catch(() => undefined);
+      if (!result.offline) {
+        void session.ensureOrgProfile();
+        void syncPending().catch(() => undefined);
+      }
     }
   } finally { connectivityRunning = false; }
 }
