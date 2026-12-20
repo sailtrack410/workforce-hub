@@ -963,12 +963,19 @@ const groupFilePreview = ref<GroupFilePreviewState | null>(null);
 let groupFilePreviewSeq = 0;
 let groupFilePreviewController: AbortController | null = null;
 let reopenGroupFilesListAfterPreview = false;
+interface GroupFileDownloadQuery {
+  target: GroupFileDownloadTarget;
+  lifecycleId: number;
+  contextKey: string;
+  conversationId: string;
+  user: typeof session.user;
+}
 const pendingGroupFileSync = new Map<string, GroupFileDownloadTarget>();
+const activeGroupFileDownloadQueries = new Map<string, GroupFileDownloadQuery>();
 const GROUP_FILE_DOWNLOAD_POLL_MS = 800;
 const GROUP_FILE_DOWNLOAD_RECORD_WAIT_MS = 15_000;
 const GROUP_FILE_DOWNLOAD_QUERY_MAX_ERRORS = 3;
 let groupFileDownloadTimer: ReturnType<typeof setTimeout> | undefined;
-let groupFileDownloadSyncing = false;
 let groupFilesContextKey = '';
 let groupFilesRequestSeq = 0;
 let groupFileLifecycleId = 0;
@@ -986,12 +993,17 @@ function resetGroupFileFilters() {
   resetGroupFileScroll();
 }
 
-function stopGroupFileDownloadSync() {
+function stopGroupFileDownloadTimer() {
   if (groupFileDownloadTimer !== undefined) {
     clearTimeout(groupFileDownloadTimer);
     groupFileDownloadTimer = undefined;
   }
+}
+
+function stopGroupFileDownloadSync() {
+  stopGroupFileDownloadTimer();
   pendingGroupFileSync.clear();
+  activeGroupFileDownloadQueries.clear();
 }
 
 function invalidateGroupFileOperations() {
@@ -1259,7 +1271,7 @@ function scheduleGroupFileDownloadSync() {
   if (groupFileDownloadTimer !== undefined || pendingGroupFileSync.size === 0) return;
   groupFileDownloadTimer = setTimeout(() => {
     groupFileDownloadTimer = undefined;
-    void syncGroupFileDownloads();
+    syncGroupFileDownloads();
   }, GROUP_FILE_DOWNLOAD_POLL_MS);
 }
 
@@ -1270,76 +1282,87 @@ function failGroupFileDownloadTarget(target: GroupFileDownloadTarget, message: s
   showToast(message);
 }
 
-async function syncGroupFileDownloads() {
-  if (groupFileDownloadSyncing || pendingGroupFileSync.size === 0) return;
-  groupFileDownloadSyncing = true;
+async function runGroupFileDownloadQuery(query: GroupFileDownloadQuery, desktop: NonNullable<typeof window.workforceDesktop>) {
+  const { target } = query;
+  const sameQuery = () => activeGroupFileDownloadQueries.get(target.key) === query
+    && pendingGroupFileSync.get(target.key) === target
+    && groupFileLifecycleId === query.lifecycleId
+    && groupFilesContextKey === query.contextKey
+    && activeId.value === query.conversationId
+    && session.user === query.user;
   try {
-    const desktop = window.workforceDesktop;
-    if (!desktop) {
-      stopGroupFileDownloadSync();
-      return;
-    }
-    const first = pendingGroupFileSync.values().next().value as GroupFileDownloadTarget | undefined;
-    if (!first) return;
     let rows: any[] | null = null;
     try {
-      rows = await desktop.downloads(first.context);
+      rows = await desktop.downloads(target.context);
     } catch {
       rows = null;
     }
-    if (pendingGroupFileSync.size === 0) return;
+    if (!sameQuery()) return;
     if (!Array.isArray(rows)) {
-      for (const target of [...pendingGroupFileSync.values()]) {
-        if (pendingGroupFileSync.get(target.key) !== target) continue;
-        if (groupFilesContextKey !== target.contextKey || activeId.value !== target.conversationId || session.user !== target.user) {
-          pendingGroupFileSync.delete(target.key);
-          continue;
-        }
-        target.errorCount += 1;
-        if (target.errorCount >= GROUP_FILE_DOWNLOAD_QUERY_MAX_ERRORS) {
-          failGroupFileDownloadTarget(target, '下载状态查询失败，请重试');
-        }
+      target.errorCount += 1;
+      if (target.errorCount >= GROUP_FILE_DOWNLOAD_QUERY_MAX_ERRORS) {
+        failGroupFileDownloadTarget(target, '下载状态查询失败，请重试');
       }
       return;
     }
-    for (const target of [...pendingGroupFileSync.values()]) {
-      if (pendingGroupFileSync.get(target.key) !== target) continue;
-      if (groupFilesContextKey !== target.contextKey || activeId.value !== target.conversationId || session.user !== target.user) {
-        pendingGroupFileSync.delete(target.key);
-        continue;
+    target.errorCount = 0;
+    const current = target.downloadId
+      ? rows.find((row: any) => row && String(row.id) === target.downloadId)
+      : rows
+        .filter((row: any) => row && row.direction === 'download'
+          && String(row.attachmentRefId ?? '') === target.key
+          && !target.knownIds.has(String(row.id)))
+        .sort((a: any, b: any) => Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0))[0];
+    if (!current) {
+      if (target.downloadId) {
+        failGroupFileDownloadTarget(target, '下载任务不存在，请重试');
+      } else if (Date.now() - target.startedAt >= GROUP_FILE_DOWNLOAD_RECORD_WAIT_MS) {
+        failGroupFileDownloadTarget(target, '下载任务未创建，请重试');
       }
-      target.errorCount = 0;
-      const current = target.downloadId
-        ? rows.find((row: any) => row && String(row.id) === target.downloadId)
-        : rows
-          .filter((row: any) => row && row.direction === 'download'
-            && String(row.attachmentRefId ?? '') === target.key
-            && !target.knownIds.has(String(row.id)))
-          .sort((a: any, b: any) => Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0))[0];
-      if (!current) {
-        if (target.downloadId) {
-          failGroupFileDownloadTarget(target, '下载任务不存在，请重试');
-        } else if (Date.now() - target.startedAt >= GROUP_FILE_DOWNLOAD_RECORD_WAIT_MS) {
-          failGroupFileDownloadTarget(target, '下载任务未创建，请重试');
-        }
-        continue;
-      }
-      const status = String(current.status ?? '');
-      const downloadId = String(current.id);
-      target.downloadId = downloadId;
-      if (status === 'done') {
-        groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'done', downloadId } };
-        pendingGroupFileSync.delete(target.key);
-      } else if (status === 'failed' || status === 'cancelled') {
-        failGroupFileDownloadTarget(target, '下载失败，请重试');
-      } else {
-        groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'started', downloadId } };
-      }
+      return;
+    }
+    const status = String(current.status ?? '');
+    const downloadId = String(current.id);
+    target.downloadId = downloadId;
+    if (status === 'done') {
+      groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'done', downloadId } };
+      pendingGroupFileSync.delete(target.key);
+    } else if (status === 'failed' || status === 'cancelled') {
+      failGroupFileDownloadTarget(target, '下载失败，请重试');
+    } else {
+      groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'started', downloadId } };
     }
   } finally {
-    groupFileDownloadSyncing = false;
-    if (pendingGroupFileSync.size > 0) scheduleGroupFileDownloadSync();
+    if (activeGroupFileDownloadQueries.get(target.key) === query) activeGroupFileDownloadQueries.delete(target.key);
+    if (pendingGroupFileSync.size === 0) stopGroupFileDownloadTimer();
   }
+}
+
+function syncGroupFileDownloads() {
+  const desktop = window.workforceDesktop;
+  if (!desktop) {
+    stopGroupFileDownloadSync();
+    return;
+  }
+  for (const target of [...pendingGroupFileSync.values()]) {
+    if (pendingGroupFileSync.get(target.key) !== target) continue;
+    if (activeGroupFileDownloadQueries.has(target.key)) continue;
+    if (groupFilesContextKey !== target.contextKey || activeId.value !== target.conversationId || session.user !== target.user) {
+      pendingGroupFileSync.delete(target.key);
+      continue;
+    }
+    const query: GroupFileDownloadQuery = {
+      target,
+      lifecycleId: groupFileLifecycleId,
+      contextKey: groupFilesContextKey,
+      conversationId: activeId.value,
+      user: session.user,
+    };
+    activeGroupFileDownloadQueries.set(target.key, query);
+    void runGroupFileDownloadQuery(query, desktop);
+  }
+  if (pendingGroupFileSync.size > 0) scheduleGroupFileDownloadSync();
+  else stopGroupFileDownloadTimer();
 }
 
 async function syncCompletedGroupFileDownloads() {

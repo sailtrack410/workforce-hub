@@ -631,6 +631,13 @@ describe('桌面端下载记录关联与打开所在文件夹（任务点 D2）'
       downloads: vi.fn(async () => rows.map((row) => ({ ...row }))),
       download: vi.fn(async (_url: string, _metadata?: { attachmentRefId?: string }) => undefined),
       openDownload: vi.fn(async (_context: string, _id: string, _location?: boolean) => undefined),
+      readDraft: vi.fn(async () => null),
+      saveDraft: vi.fn(async () => undefined),
+      listMessages: vi.fn(async () => []),
+      replaceMessages: vi.fn(async () => undefined),
+      clearMessages: vi.fn(async () => undefined),
+      removeMessage: vi.fn(async () => undefined),
+      pendingOperations: vi.fn(async () => []),
       rows,
     };
     vi.stubGlobal('window', { workforceDesktop: desktop });
@@ -813,6 +820,111 @@ describe('桌面端下载记录关联与打开所在文件夹（任务点 D2）'
     expect(view.groupFileDownloadState(target).phase).toBe('started');
     expect(desktop.download).toHaveBeenCalledTimes(2);
     view.stopGroupFileDownloadSync();
+  });
+
+  it('切换账号后上一轮询的迟到数据不能写进同附件的新任务', async () => {
+    const desktop = desktopStub('ctx-1');
+    const target = file();
+    const late = deferred<any[]>();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValue(localTicket as any);
+    const view = await openFiles([target]);
+    await settleDesktop();
+    desktop.downloads.mockResolvedValueOnce([]).mockReturnValueOnce(late.promise);
+    await view.downloadGroupFile(target);
+    await settleDesktop();
+    expect(view.groupFileDownloadBusy(target)).toBe(true);
+
+    desktop.cacheContext.mockResolvedValue('ctx-2');
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([target] as any);
+    fixture.session.user = { userId: '2', loginName: 'p1.yi', displayName: '测试乙' };
+    await settleDesktop();
+    await view.downloadGroupFile(target);
+    await settleDesktop();
+    expect(view.groupFileDownloadBusy(target)).toBe(true);
+    expect(desktop.download).toHaveBeenCalledTimes(2);
+
+    late.resolve([{ id: 'first-done', direction: 'download', attachmentRefId: target.attachmentRefId, status: 'done', createdAt: Date.now() }]);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(target).phase).toBe('started');
+    expect(view.canOpenGroupFileLocation(target)).toBe(false);
+    desktop.rows.push({ id: 'second-done', direction: 'download', attachmentRefId: target.attachmentRefId, status: 'done', createdAt: Date.now() });
+    await vi.advanceTimersByTimeAsync(1800);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(target)).toMatchObject({ phase: 'done', downloadId: 'second-done' });
+    view.stopGroupFileDownloadSync();
+  });
+
+  it('切群后旧群迟到的查询结果不写入新群同一附件任务', async () => {
+    const desktop = desktopStub();
+    const target = file();
+    const targetB = groupFile('9007199254740993', '桌面资料.txt', { conversationId: '102' });
+    const late = deferred<any[]>();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValue(localTicket as any);
+    const view = await openFiles([target]);
+    await settleDesktop();
+    desktop.downloads.mockResolvedValueOnce([]).mockReturnValueOnce(late.promise);
+    await view.downloadGroupFile(target);
+    await settleDesktop();
+    fixture.route.params.conversationId = '102';
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([targetB] as any);
+    await settleDesktop();
+    await view.downloadGroupFile(targetB);
+    await settleDesktop();
+
+    late.resolve([{ id: 'group-a-done', direction: 'download', attachmentRefId: target.attachmentRefId, status: 'done', createdAt: Date.now() }]);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(targetB).phase).toBe('started');
+    expect(view.canOpenGroupFileLocation(targetB)).toBe(false);
+    desktop.rows.push({ id: 'group-b-done', direction: 'download', attachmentRefId: targetB.attachmentRefId, status: 'done', createdAt: Date.now() });
+    await vi.advanceTimersByTimeAsync(1800);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(targetB)).toMatchObject({ phase: 'done', downloadId: 'group-b-done' });
+    view.stopGroupFileDownloadSync();
+  });
+
+  it('退群失权后旧轮询迟到结果不恢复状态且清理轮询计时器', async () => {
+    const desktop = desktopStub();
+    const target = file();
+    const late = deferred<any[]>();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValue(localTicket as any);
+    const view = await openFiles([target]);
+    await settleDesktop();
+    desktop.downloads.mockResolvedValueOnce([]).mockReturnValueOnce(late.promise);
+    await view.downloadGroupFile(target);
+    await settleDesktop();
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    vi.mocked(imApi.groupFiles).mockRejectedValueOnce(new ApiError('无权访问该群聊', { status: 403 }));
+    await view.refreshGroupFiles();
+    await flush();
+    expect(view.groupFilesError.value).toBe('无权访问该群聊');
+    expect(view.groupFileDownloads.value).toEqual({});
+    expect(vi.getTimerCount()).toBe(0);
+    late.resolve([{ id: 'after-leave-done', direction: 'download', attachmentRefId: target.attachmentRefId, status: 'done', createdAt: Date.now() }]);
+    await settleDesktop();
+    expect(view.groupFileDownloads.value).toEqual({});
+    expect(view.canOpenGroupFileLocation(target)).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    view.stopGroupFileDownloadSync();
+  });
+
+  it('卸载后下载记录轮询的迟到结果不落地且清理计时器', async () => {
+    const desktop = desktopStub();
+    const target = file();
+    const late = deferred<any[]>();
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValue(localTicket as any);
+    const view = await openFiles([target]);
+    await settleDesktop();
+    desktop.downloads.mockResolvedValueOnce([]).mockReturnValueOnce(late.promise);
+    await view.downloadGroupFile(target);
+    await settleDesktop();
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    fixture.beforeUnmount();
+    expect(vi.getTimerCount()).toBe(0);
+    late.resolve([{ id: 'after-unmount-done', direction: 'download', attachmentRefId: target.attachmentRefId, status: 'done', createdAt: Date.now() }]);
+    await settleDesktop();
+    expect(view.groupFileDownloadState(target)?.phase).toBe('started');
+    expect(view.canOpenGroupFileLocation(target)).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('切换账号清空下载关联，不能打开原账号下载记录', async () => {
