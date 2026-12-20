@@ -34,7 +34,7 @@ import type { AgentResponse, EmployeeFileResponse, EntityId, ImConversationSumma
 import { toMessageView, friendlyTime, isImageAttachment, TIME_DIVIDER_GAP, type MessageView } from '@/utils/message';
 import { conversationTime, conversationWidth, resolveConversationId } from '@/utils/imLayout';
 import type { ImageViewerItem } from '@/utils/imageViewer';
-import { GROUP_FILE_PAGE_SIZE, GROUP_FILE_TYPE_OPTIONS, filterGroupFiles, type GroupFileTypeFilter } from '@/utils/groupFiles';
+import { GROUP_FILE_PAGE_SIZE, GROUP_FILE_TYPE_OPTIONS, filterGroupFiles, isAllowedGroupFilePreviewMime, isPreviewableGroupFile, type GroupFileTypeFilter } from '@/utils/groupFiles';
 
 const session = useSessionStore();
 const im = useImStore();
@@ -947,6 +947,18 @@ interface GroupFileDownloadTarget {
   key: string;
   knownIds: Set<string>;
 }
+interface GroupFilePreviewState {
+  key: string;
+  file: ImGroupFileResponse;
+  url: string;
+  loading: boolean;
+  failed: boolean;
+  message: string;
+}
+const groupFilePreview = ref<GroupFilePreviewState | null>(null);
+let groupFilePreviewSeq = 0;
+let groupFilePreviewController: AbortController | null = null;
+let reopenGroupFilesListAfterPreview = false;
 const pendingGroupFileSync = new Map<string, GroupFileDownloadTarget>();
 const GROUP_FILE_DOWNLOAD_POLL_MS = 800;
 let groupFileDownloadTimer: ReturnType<typeof setTimeout> | undefined;
@@ -979,6 +991,8 @@ function resetGroupFilesState() {
   groupFilesError.value = '';
   groupFilesLoaded.value = false;
   groupFilesDialogOpen.value = false;
+  reopenGroupFilesListAfterPreview = false;
+  releaseGroupFilePreview();
   stopGroupFileDownloadSync();
   groupFileDownloads.value = {};
   resetGroupFileFilters();
@@ -1065,6 +1079,88 @@ watch([groupFilesKeyword, groupFilesType], () => {
   groupFilesLimit.value = GROUP_FILE_PAGE_SIZE;
   resetGroupFileScroll();
 });
+
+function revokeGroupFilePreviewUrl(url?: string) {
+  if (!url || !url.startsWith('blob:')) return;
+  try { URL.revokeObjectURL(url); } catch { /* 资源已释放 */ }
+}
+
+function releaseGroupFilePreview() {
+  groupFilePreviewSeq += 1;
+  groupFilePreviewController?.abort();
+  groupFilePreviewController = null;
+  if (groupFilePreview.value?.url) revokeGroupFilePreviewUrl(groupFilePreview.value.url);
+  groupFilePreview.value = null;
+}
+
+function closeGroupFilePreview() {
+  const reopen = reopenGroupFilesListAfterPreview;
+  reopenGroupFilesListAfterPreview = false;
+  releaseGroupFilePreview();
+  if (reopen) groupFilesDialogOpen.value = true;
+}
+
+async function openGroupFilePreview(file: ImGroupFileResponse) {
+  const conversationId = activeId.value;
+  const user = session.user;
+  const contextKey = groupFilesContextKey;
+  if (!conversationId || activeKind.value !== 'team' || !user || !contextKey) return;
+  if (!groupFiles.value.some((item) => String(item.attachmentRefId) === String(file.attachmentRefId))) return;
+  if (!isPreviewableGroupFile(file)) {
+    showToast('该文件暂不支持预览，请下载查看');
+    return;
+  }
+  if (groupFilesDialogOpen.value) {
+    reopenGroupFilesListAfterPreview = true;
+    groupFilesDialogOpen.value = false;
+  }
+  releaseGroupFilePreview();
+  const seq = groupFilePreviewSeq;
+  const controller = new AbortController();
+  groupFilePreviewController = controller;
+  const sameContext = () => groupFilePreviewSeq === seq && groupFilesContextKey === contextKey
+    && activeId.value === conversationId && activeKind.value === 'team' && session.user === user;
+  groupFilePreview.value = { key: String(file.attachmentRefId), file, url: '', loading: true, failed: false, message: '' };
+  try {
+    const ticket = await imApi.createGroupFileDownloadTicket(conversationId, file.attachmentRefId, 'INLINE');
+    if (!sameContext()) return;
+    const url = ticket.downloadUrl || ticket.url || imApi.attachmentDownloadUrl(ticket.ticketNo);
+    const response = await fetch(url, { credentials: 'include', signal: controller.signal });
+    if (!sameContext()) return;
+    if (!response.ok) {
+      if (response.status === 404) throw new Error('群文件不存在或已失效');
+      if (response.status === 403) throw new Error('无权预览该文件');
+      if (response.status === 410) throw new Error('预览链接已失效，请重试');
+      throw new Error('预览加载失败，请重试');
+    }
+    if (!isAllowedGroupFilePreviewMime(response.headers.get('content-type'))) {
+      throw new Error('该文件暂不支持预览，请下载查看');
+    }
+    const blob = await response.blob();
+    if (!sameContext()) return;
+    if (blob.type && !isAllowedGroupFilePreviewMime(blob.type)) {
+      throw new Error('该文件暂不支持预览，请下载查看');
+    }
+    const objectUrl = URL.createObjectURL(blob);
+    if (!sameContext()) {
+      revokeGroupFilePreviewUrl(objectUrl);
+      return;
+    }
+    groupFilePreview.value = { key: String(file.attachmentRefId), file, url: objectUrl, loading: false, failed: false, message: '' };
+  } catch (error) {
+    if (!sameContext()) return;
+    if (error instanceof DOMException && error.name === 'AbortError') return;
+    const message = error instanceof Error && error.message ? error.message : '预览加载失败，请重试';
+    groupFilePreview.value = { key: String(file.attachmentRefId), file, url: '', loading: false, failed: true, message };
+  } finally {
+    if (groupFilePreviewController === controller) groupFilePreviewController = null;
+  }
+}
+
+async function retryGroupFilePreview() {
+  const current = groupFilePreview.value;
+  if (current) await openGroupFilePreview(current.file);
+}
 
 watch([activeId, activeKind, () => session.user], () => {
   const context = syncGroupFilesContext();
@@ -1556,6 +1652,7 @@ watch(activeId, async (id) => {
 onBeforeUnmount(() => {
   cancelPrivateLaunch();
   saveScrollPosition();
+  releaseGroupFilePreview();
   stopGroupFileDownloadSync();
   resizeCleanup?.();
 });
@@ -2248,6 +2345,10 @@ onBeforeUnmount(() => {
                     :title="groupFileDownloadState(f)?.error || undefined"
                   >{{ groupFileDownloadLabel(f) }}</span>
                   <button
+                    v-if="isPreviewableGroupFile(f)" type="button" class="im-group-file-btn"
+                    :aria-label="`预览 ${f.displayName || ''}`" @click="openGroupFilePreview(f)"
+                  >预览</button>
+                  <button
                     type="button" class="im-group-file-btn" :disabled="groupFileDownloadBusy(f)"
                     @click="downloadGroupFile(f)"
                   >{{ groupFileDownloadState(f)?.phase === 'failed' ? '重试' : '下载' }}</button>
@@ -2265,6 +2366,33 @@ onBeforeUnmount(() => {
         </div>
         <footer class="im-dialog-foot">
           <HubButton size="sm" @click="closeGroupFilesDialog">关闭</HubButton>
+        </footer>
+      </div>
+    </HubDialog>
+
+    <!-- 群文件图片预览 -->
+    <HubDialog v-if="groupFilePreview" title-id="im-group-file-preview-title" @close="closeGroupFilePreview">
+      <div class="im-dialog im-group-file-preview-dialog">
+        <header class="im-dialog-head">
+          <h2 id="im-group-file-preview-title" :title="groupFilePreview.file.displayName">{{ groupFilePreview.file.displayName || '图片预览' }}</h2>
+          <button type="button" class="im-icon-btn" aria-label="关闭图片预览" title="关闭图片预览" @click="closeGroupFilePreview">
+            <X :size="15" />
+          </button>
+        </header>
+        <div class="im-group-file-preview-body">
+          <p v-if="groupFilePreview.loading" class="im-group-files-state" role="status">正在加载预览…</p>
+          <div v-else-if="groupFilePreview.failed" class="im-group-file-preview-error" role="alert">
+            <span>{{ groupFilePreview.message || '预览加载失败，请重试' }}</span>
+            <button type="button" class="im-group-file-btn" @click="retryGroupFilePreview">重试预览</button>
+          </div>
+          <img
+            v-else-if="groupFilePreview.url" :src="groupFilePreview.url"
+            :alt="groupFilePreview.file.displayName || '图片预览'"
+          />
+        </div>
+        <footer class="im-dialog-foot">
+          <HubButton size="sm" :disabled="groupFileDownloadBusy(groupFilePreview.file)" @click="downloadGroupFile(groupFilePreview.file)">下载文件</HubButton>
+          <HubButton size="sm" variant="primary" @click="closeGroupFilePreview">关闭</HubButton>
         </footer>
       </div>
     </HubDialog>

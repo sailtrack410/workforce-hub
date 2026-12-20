@@ -4,6 +4,8 @@ import {
   GROUP_FILE_TYPE_OPTIONS,
   filterGroupFiles,
   groupFileCategory,
+  isAllowedGroupFilePreviewMime,
+  isPreviewableGroupFile,
 } from './groupFiles';
 import type { ImGroupFileResponse } from '@/api/types';
 
@@ -61,5 +63,28 @@ describe('群文件类型分类与筛选', () => {
     expect(filterGroupFiles(rows, '报告', 'archive').map((item) => item.displayName)).toEqual(['报告附件.zip']);
     expect(filterGroupFiles(rows, '', 'media')).toEqual([]);
     expect(rows).toHaveLength(4);
+  });
+});
+
+
+describe('群文件图片预览白名单', () => {
+  it('仅明确支持的常见栅格图片可预览，SVG/HTML 与未知类型不支持', () => {
+    expect(isPreviewableGroupFile(file('照片.png', 'image/png'))).toBe(true);
+    expect(isPreviewableGroupFile(file('图片.bin', 'image/jpeg'))).toBe(true);
+    expect(isPreviewableGroupFile(file('动图.GIF', ''))).toBe(true);
+    expect(isPreviewableGroupFile(file('图.webp', 'image/webp'))).toBe(true);
+    expect(isPreviewableGroupFile(file('图.svg', 'image/svg+xml'))).toBe(false);
+    expect(isPreviewableGroupFile(file('图.png', 'text/html'))).toBe(false);
+    expect(isPreviewableGroupFile(file('资料.zip', 'application/zip'))).toBe(false);
+    expect(isPreviewableGroupFile(file('README', ''))).toBe(false);
+  });
+
+  it('按响应 MIME 再校验白名单，不支持带参数以外的未知/脚本类型', () => {
+    expect(isAllowedGroupFilePreviewMime('image/png')).toBe(true);
+    expect(isAllowedGroupFilePreviewMime('image/jpeg; charset=binary')).toBe(true);
+    expect(isAllowedGroupFilePreviewMime('image/svg+xml')).toBe(false);
+    expect(isAllowedGroupFilePreviewMime('text/html; charset=utf-8')).toBe(false);
+    expect(isAllowedGroupFilePreviewMime('application/octet-stream')).toBe(false);
+    expect(isAllowedGroupFilePreviewMime(null)).toBe(false);
   });
 });

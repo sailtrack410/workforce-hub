@@ -507,3 +507,52 @@ describe('桌面端群文件定位入口 UI（任务点 D2）', () => {
     expect(desktop.openDownload).toHaveBeenCalledWith('ctx-desktop', 'dl-done-1', true);
   });
 });
+
+describe('群文件图片预览 UI（任务点 E）', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('仅图片行展示预览；点击预览以独立 INLINE 票据加载图片，可下载并关闭释放资源且回到列表', async () => {
+    const image = groupFile('9007199254740993', '照片.PNG', { mimeType: 'image/png' });
+    const doc = groupFile('9007199254740995', '说明.txt', { mimeType: 'text/plain' });
+    const fetchMock = vi.fn(async () => new Response(new Blob(['png-bytes'], { type: 'image/png' }), { status: 200, headers: { 'Content-Type': 'image/png' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview-ui');
+    const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    const { container } = await mountMessages([image, doc]);
+    openDetail(container);
+    await flushUi();
+    click(buttonByText(container, '查看全部'));
+    await flushUi();
+    const rows = rowsByClass(container, 'im-group-file-row');
+    expect(rows).toHaveLength(2);
+    const imageRow = rows.find((row) => collectText(row).includes('照片.PNG'))!;
+    const docRow = rows.find((row) => collectText(row).includes('说明.txt'))!;
+    expect(elements(imageRow).some((item) => item.type === 'button' && collectText(item).trim() === '预览')).toBe(true);
+    expect(elements(docRow).some((item) => item.type === 'button' && collectText(item).trim() === '预览')).toBe(false);
+
+    vi.mocked(imApi.createGroupFileDownloadTicket)
+      .mockResolvedValueOnce({ ticketNo: 'IMDLINLINE', downloadUrl: '/api/employee/im/attachments/download/IMDLINLINE' } as any)
+      .mockResolvedValueOnce({ ticketNo: 'IMDLATTACH', downloadUrl: '/api/employee/im/attachments/download/IMDLATTACH' } as any);
+    click(elements(imageRow).find((item) => item.type === 'button' && collectText(item).trim() === '预览'));
+    await flushUi();
+    await vi.waitFor(() => expect(elements(container).some((item) => item.type === 'img' && item.props.src === 'blob:preview-ui')).toBe(true));
+    expect(collectText(container)).toContain('照片.PNG');
+    expect(fetchMock).toHaveBeenCalledWith('/api/employee/im/attachments/download/IMDLINLINE', expect.objectContaining({ credentials: 'include' }));
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledWith('101', '9007199254740993', 'INLINE');
+    expect(imApi.createMessageAttachmentDownloadTicket).not.toHaveBeenCalled();
+    // 预览期间列表暂时收起，关闭后恢复
+    expect(rowsByClass(container, 'im-group-file-row')).toHaveLength(0);
+
+    click(buttonByText(container, '下载文件'));
+    await flushUi();
+    await vi.waitFor(() => expect(downloadFile).toHaveBeenCalledWith('/api/employee/im/attachments/download/IMDLATTACH'));
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenNthCalledWith(2, '101', '9007199254740993', 'ATTACHMENT');
+    expect(createUrl).toHaveBeenCalledTimes(1);
+
+    click(buttonByAria(container, '关闭图片预览'));
+    await flushUi();
+    expect(elements(container).some((item) => item.type === 'img' && item.props.src === 'blob:preview-ui')).toBe(false);
+    expect(revokeUrl).toHaveBeenCalledWith('blob:preview-ui');
+    expect(rowsByClass(container, 'im-group-file-row')).toHaveLength(2);
+  });
+});

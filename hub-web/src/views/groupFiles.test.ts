@@ -38,6 +38,7 @@ vi.mock('@/api', () => ({
   imApi: {
     groupFiles: vi.fn(), conversations: vi.fn(), messages: vi.fn(), detail: vi.fn(),
     startPrivateConversation: vi.fn(), createGroupFileDownloadTicket: vi.fn(),
+    createMessageAttachmentDownloadTicket: vi.fn(),
     attachmentDownloadUrl: (ticketNo: string) => `/api/employee/im/attachments/download/${ticketNo}`,
   },
   orgApi: { profile: vi.fn(), manager: vi.fn(), subordinates: vi.fn(), colleagues: vi.fn(), preferences: vi.fn() },
@@ -627,5 +628,148 @@ describe('桌面端下载记录关联与打开所在文件夹（任务点 D2）'
     expect(desktop.openDownload).not.toHaveBeenCalled();
     expect(desktop.downloads).toHaveBeenLastCalledWith('ctx-2');
     view.stopGroupFileDownloadSync();
+  });
+});
+
+describe('群文件安全预览（任务点 E）', () => {
+  const previewUrl = 'blob:preview-file';
+  let fetchMock: any;
+  let createUrl: any;
+  let revokeUrl: any;
+
+  const setupPreview = async (fileRows: ImGroupFileResponse[], ticketImpl?: any, fetchImpl?: any) => {
+    fetchMock = vi.fn(fetchImpl || (async () => new Response(new Blob(['png-bytes'], { type: 'image/png' }), { status: 200, headers: { 'Content-Type': 'image/png' } })));
+    vi.stubGlobal('fetch', fetchMock);
+    createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue(previewUrl);
+    revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    const ticket = ticketImpl || (async () => ({ ticketNo: 'IMDLPREVIEW', downloadUrl: '/api/employee/im/attachments/download/IMDLPREVIEW' }));
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockImplementation(ticket as any);
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce(fileRows as any);
+    const view = setupView('101');
+    await flush();
+    view.openGroupFilesDialog();
+    return view;
+  };
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('图片预览使用独立 INLINE 票据并从响应字节渲染，关闭释放临时地址并可重新打开', async () => {
+    const image = groupFile('9007199254740993', '照片.png', { mimeType: 'image/png' });
+    const view = await setupPreview([image]);
+    await view.openGroupFilePreview(image);
+    await flush();
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenCalledWith('101', '9007199254740993', 'INLINE');
+    expect(imApi.createMessageAttachmentDownloadTicket).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledWith('/api/employee/im/attachments/download/IMDLPREVIEW', expect.objectContaining({ credentials: 'include' }));
+    expect(view.groupFilePreview.value).toMatchObject({ loading: false, failed: false, url: previewUrl });
+    expect(view.canOpenGroupFileLocation(image)).toBe(false);
+    // 从完整列表打开预览时列表暂时隐藏，关闭后恢复列表
+    expect(view.groupFilesDialogOpen.value).toBe(false);
+    view.closeGroupFilePreview();
+    await flush();
+    expect(view.groupFilePreview.value).toBeNull();
+    expect(revokeUrl).toHaveBeenCalledWith(previewUrl);
+    expect(view.groupFilesDialogOpen.value).toBe(true);
+  });
+
+  it('预览后仍可单独下载：再次申请 ATTACHMENT 票据，不复用预览票据或假造消息附件', async () => {
+    const image = groupFile('9007199254740993', '照片.png', { mimeType: 'image/png' });
+    const view = await setupPreview([image], (async (_c: string, _a: string, downloadType: string) => ({
+      ticketNo: downloadType === 'INLINE' ? 'IMDLINLINE' : 'IMDLATTACH',
+      downloadUrl: `/api/employee/im/attachments/download/${downloadType === 'INLINE' ? 'IMDLINLINE' : 'IMDLATTACH'}`,
+    })) as any);
+    await view.openGroupFilePreview(image);
+    await flush();
+    expect(view.groupFilePreview.value?.url).toBe(previewUrl);
+    await view.downloadGroupFile(image);
+    await flush();
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenNthCalledWith(1, '101', '9007199254740993', 'INLINE');
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenNthCalledWith(2, '101', '9007199254740993', 'ATTACHMENT');
+    expect(downloadFile).toHaveBeenCalledWith('/api/employee/im/attachments/download/IMDLATTACH');
+    expect(imApi.createMessageAttachmentDownloadTicket).not.toHaveBeenCalled();
+    expect(view.groupFilePreview.value?.url).toBe(previewUrl);
+    expect(revokeUrl).not.toHaveBeenCalled();
+  });
+
+  it('不支持类型不发预览请求并提示下载；响应类型不符/失效/失败不渲染且仍可下载或重试预览', async () => {
+    const unsupported = groupFile('9007199254740995', '源码.html', { mimeType: 'text/html' });
+    const image = groupFile('9007199254740993', '照片.png', { mimeType: 'image/png' });
+    const view = await setupPreview([unsupported, image]);
+    await view.openGroupFilePreview(unsupported);
+    expect(fixture.toastShow).toHaveBeenCalledWith('该文件暂不支持预览，请下载查看');
+    expect(view.groupFilePreview.value).toBeNull();
+    expect(imApi.createGroupFileDownloadTicket).not.toHaveBeenCalled();
+
+    // 响应真实内容类型不是图片：不创建临时 URL
+    fetchMock.mockResolvedValueOnce(new Response('<script>alert(1)</script>', { status: 200, headers: { 'Content-Type': 'text/html' } }));
+    await view.openGroupFilePreview(image);
+    await flush();
+    expect(view.groupFilePreview.value).toMatchObject({ loading: false, failed: true, url: '' });
+    expect(view.groupFilePreview.value?.message).toContain('不支持预览');
+    expect(createUrl).not.toHaveBeenCalled();
+
+    // 预览失败仍可下载（独立申请 ATTACHMENT 票据）
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValueOnce({ ticketNo: 'IMDLDL', downloadUrl: '/api/employee/im/attachments/download/IMDLDL' } as any);
+    await view.downloadGroupFile(image);
+    expect(downloadFile).toHaveBeenCalledWith('/api/employee/im/attachments/download/IMDLDL');
+
+    // 预览票据失效提示后可重新申请预览票据
+    fetchMock.mockResolvedValueOnce(new Response('', { status: 410 }));
+    await view.retryGroupFilePreview();
+    await flush();
+    expect(view.groupFilePreview.value?.failed).toBe(true);
+    expect(view.groupFilePreview.value?.message).toContain('失效');
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValueOnce({ ticketNo: 'IMDLPREVIEW2', downloadUrl: '/api/employee/im/attachments/download/IMDLPREVIEW2' } as any);
+    fetchMock.mockResolvedValueOnce(new Response(new Blob(['png'], { type: 'image/png' }), { status: 200, headers: { 'Content-Type': 'image/png' } }));
+    await view.retryGroupFilePreview();
+    await flush();
+    expect(view.groupFilePreview.value).toMatchObject({ failed: false, url: previewUrl });
+    expect(imApi.createGroupFileDownloadTicket).toHaveBeenLastCalledWith('101', '9007199254740993', 'INLINE');
+  });
+
+  it('关闭、切群或切账号会清掉预览并释放 URL；迟到的预览响应不得重新打开窗口', async () => {
+    const image = groupFile('9007199254740993', '照片.png', { mimeType: 'image/png' });
+    const view = await setupPreview([image]);
+    // 关闭前响应未返回：关闭后迟到响应被忽略且不创建 URL
+    const pendingFetch = deferred<Response>();
+    fetchMock.mockReturnValueOnce(pendingFetch.promise);
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValueOnce({ ticketNo: 'IMDLLATE', downloadUrl: '/api/employee/im/attachments/download/IMDLLATE' } as any);
+    const loading = view.openGroupFilePreview(image);
+    await flush();
+    expect(view.groupFilePreview.value?.loading).toBe(true);
+    const signal = fetchMock.mock.calls.at(-1)![1].signal as AbortSignal;
+    view.closeGroupFilePreview();
+    expect(signal.aborted).toBe(true);
+    pendingFetch.resolve(new Response(new Blob(['png'], { type: 'image/png' }), { status: 200, headers: { 'Content-Type': 'image/png' } }));
+    await loading;
+    await flush();
+    expect(view.groupFilePreview.value).toBeNull();
+    expect(createUrl).not.toHaveBeenCalled();
+
+    // 预览成功后切群：清空预览并释放 URL
+    fetchMock.mockResolvedValueOnce(new Response(new Blob(['png'], { type: 'image/png' }), { status: 200, headers: { 'Content-Type': 'image/png' } }));
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValueOnce({ ticketNo: 'IMDLOK', downloadUrl: '/api/employee/im/attachments/download/IMDLOK' } as any);
+    await view.openGroupFilePreview(image);
+    await flush();
+    expect(view.groupFilePreview.value?.url).toBe(previewUrl);
+    fixture.route.params.conversationId = '102';
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([] as any);
+    await flush();
+    expect(view.groupFilePreview.value).toBeNull();
+    expect(revokeUrl).toHaveBeenCalledWith(previewUrl);
+
+    // 切账号同样清理预览状态
+    fixture.route.params.conversationId = '101';
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([image] as any);
+    await flush();
+    fetchMock.mockResolvedValueOnce(new Response(new Blob(['png'], { type: 'image/png' }), { status: 200, headers: { 'Content-Type': 'image/png' } }));
+    vi.mocked(imApi.createGroupFileDownloadTicket).mockResolvedValueOnce({ ticketNo: 'IMDLOK2', downloadUrl: '/api/employee/im/attachments/download/IMDLOK2' } as any);
+    await view.openGroupFilePreview(image);
+    await flush();
+    expect(view.groupFilePreview.value?.url).toBe(previewUrl);
+    fixture.session.user = { userId: '2', loginName: 'p1.yi', displayName: '测试乙' };
+    vi.mocked(imApi.groupFiles).mockResolvedValueOnce([image] as any);
+    await flush();
+    expect(view.groupFilePreview.value).toBeNull();
   });
 });

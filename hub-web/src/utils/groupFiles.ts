@@ -43,3 +43,19 @@ export function filterGroupFiles(
     return true;
   });
 }
+
+
+const PREVIEWABLE_IMAGE_MIME = new Set([
+  'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp', 'image/avif',
+]);
+const PREVIEWABLE_IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|avif)$/i;
+
+export function isPreviewableGroupFile(file: Pick<ImGroupFileResponse, 'displayName' | 'mimeType'>) {
+  const mime = normalizedMime(file);
+  if (mime) return PREVIEWABLE_IMAGE_MIME.has(mime);
+  return PREVIEWABLE_IMAGE_EXT.test(file.displayName || '');
+}
+
+export function isAllowedGroupFilePreviewMime(mimeType?: string | null) {
+  return PREVIEWABLE_IMAGE_MIME.has((mimeType || '').split(';')[0].trim().toLowerCase());
+}
