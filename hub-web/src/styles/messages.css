@@ -666,3 +666,157 @@
   color: var(--hw-muted);
   margin-left: 4px;
 }
+
+/* 群文件加载错误：可见、可重试，不与成功空状态混淆 */
+.im-files-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--hw-red-bg);
+  color: var(--hw-red);
+  font-size: 12px;
+}
+.im-files-error span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.im-files-error button {
+  flex: none;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.im-files-error button:disabled { opacity: 0.6; cursor: default; }
+
+/* 群文件侧栏头部与完整列表 */
+.im-group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 6px; padding: 0 4px; }
+.im-group-head .im-group-title { margin: 0; padding: 0; }
+.im-group-link {
+  flex: none;
+  padding: 2px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--hw-primary);
+  font-size: 11px;
+  cursor: pointer;
+}
+.im-group-link:hover { text-decoration: underline; }
+.im-group-files-dialog { width: 560px; max-width: min(560px, calc(100vw - 48px)); }
+.im-group-files-dialog .im-dialog-head h2 { min-width: 0; }
+.im-group-files-total { margin-left: 6px; font-size: 12px; font-weight: 400; font-style: normal; color: var(--hw-muted); }
+.im-group-files-body { min-height: 92px; }
+.im-group-files-state {
+  margin: 0;
+  padding: 28px 8px;
+  color: var(--hw-muted);
+  font-size: 13px;
+  text-align: center;
+}
+.im-group-files-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: min(48vh, 380px);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.im-group-file-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--hw-inner);
+}
+.im-group-file-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.im-group-file-main strong {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--hw-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.im-group-file-main small {
+  font-size: 11px;
+  color: var(--hw-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.im-group-file-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.im-group-file-btn {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--hw-border);
+  border-radius: 999px;
+  background: var(--hw-card);
+  color: var(--hw-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.im-group-file-btn:hover:not(:disabled) { border-color: var(--hw-sky-strong); }
+.im-group-file-btn:disabled { opacity: 0.6; cursor: default; }
+.im-group-files-spinning { animation: im-group-files-spin 900ms linear infinite; }
+@keyframes im-group-files-spin { to { transform: rotate(360deg); } }
+
+/* 群文件搜索、类型筛选与分批展示 */
+.im-group-files-toolbar { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+.im-group-files-search { flex: none; }
+.im-group-files-search input { min-width: 0; }
+.im-file-type-filters { display: flex; flex-wrap: wrap; gap: 4px; }
+.im-group-files-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 11px;
+  color: var(--hw-muted);
+}
+.im-group-files-more { display: flex; justify-content: center; margin-top: 10px; }
+.im-group-files-state .im-group-file-btn { margin-left: 10px; }
+
+/* 群文件下载状态 */
+.im-group-file-status { font-size: 11px; color: var(--hw-muted); white-space: nowrap; }
+.im-group-file-status.is-failed { color: var(--hw-red); }
+.im-group-file-status.is-done { color: var(--hw-primary); }
+
+/* 群文件图片安全预览 */
+.im-group-file-preview-dialog { width: 720px; max-width: min(720px, calc(100vw - 48px)); }
+.im-group-file-preview-dialog .im-dialog-head h2 {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.im-group-file-preview-body {
+  display: grid;
+  place-items: center;
+  min-height: 120px;
+  padding: 8px;
+  border-radius: 10px;
+  background: var(--hw-inner);
+}
+.im-group-file-preview-body img {
+  display: block;
+  max-width: 100%;
+  max-height: min(62vh, 520px);
+  border-radius: 8px;
+  object-fit: contain;
+}
+.im-group-file-preview-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 8px;
+  color: var(--hw-secondary);
+  font-size: 13px;
+  text-align: center;
+}

@@ -1,4 +1,4 @@
-export async function downloadFile(url: string) {
-  if (window.workforceDesktop) await window.workforceDesktop.download(url);
+export async function downloadFile(url: string, metadata?: { attachmentRefId: string }) {
+  if (window.workforceDesktop) await window.workforceDesktop.download(url, metadata);
   else window.open(url, '_blank', 'noopener');
 }

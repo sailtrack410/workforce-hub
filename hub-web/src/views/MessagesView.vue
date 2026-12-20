@@ -10,7 +10,7 @@ import { useRoute, useRouter } from 'vue-router';
 import {
   AtSign, BellOff, BookUser, Check, ChevronDown, ChevronRight, Cloud, FileText,
   Image, LogOut, MessageSquare, MoreHorizontal,
-  PanelRightClose, PanelRightOpen, Paperclip, Pin, Plus, Search, Send,
+  PanelRightClose, PanelRightOpen, Paperclip, Pin, Plus, RefreshCw, Search, Send,
   Trash2, UsersRound, X, Zap,
 } from 'lucide-vue-next';
 import HubAvatar from '@/components/base/HubAvatar.vue';
@@ -26,13 +26,16 @@ import { useSessionStore } from '@/stores/session';
 import { useImStore, kindOf, lastMessageText } from '@/stores/im';
 import { getMessageScroll, saveMessageScroll, loadMessageScroll } from '@/stores/messageScroll';
 import { uploadImAttachment } from '@/composables/useUpload';
+import { formatSize } from '@/services/drive';
 import { downloadFile } from '@/services/download';
 import { currentContext, localStatus } from '@/services/localData';
 import { agentApi, contactsApi, fileApi, imApi } from '@/api';
+import { ApiError } from '@/api/http';
 import type { AgentResponse, EmployeeFileResponse, EntityId, ImConversationSummaryResponse, ImGroupFileResponse, ImGroupNoticeResponse, ImMessageAttachment, ImMessageResponse } from '@/api/types';
 import { toMessageView, friendlyTime, isImageAttachment, TIME_DIVIDER_GAP, type MessageView } from '@/utils/message';
 import { conversationTime, conversationWidth, resolveConversationId } from '@/utils/imLayout';
 import type { ImageViewerItem } from '@/utils/imageViewer';
+import { GROUP_FILE_PAGE_SIZE, GROUP_FILE_TYPE_OPTIONS, filterGroupFiles, isAllowedGroupFilePreviewMime, isPreviewableGroupFile, type GroupFileTypeFilter } from '@/utils/groupFiles';
 
 const session = useSessionStore();
 const im = useImStore();
@@ -926,38 +929,606 @@ async function togglePreference(key: PrefKey) {
 /* 群文件（仅群聊）：进入群会话时加载 */
 const groupFiles = ref<ImGroupFileResponse[]>([]);
 const groupFilesLoading = ref(false);
-async function loadGroupFiles() {
+const groupFilesError = ref('');
+const groupFilesLoaded = ref(false);
+const groupFilesDialogOpen = ref(false);
+const groupFilesDialogTrigger = ref<HTMLElement | null>(null);
+const groupFilesKeyword = ref('');
+const groupFilesType = ref<GroupFileTypeFilter>('all');
+const groupFilesLimit = ref(GROUP_FILE_PAGE_SIZE);
+const groupFilesListRef = ref<HTMLElement | null>(null);
+type GroupFileDownloadPhase = 'pending' | 'started' | 'done' | 'failed';
+interface GroupFileDownloadState { phase: GroupFileDownloadPhase; error?: string; downloadId?: string; }
+const groupFileDownloads = ref<Record<string, GroupFileDownloadState>>({});
+interface GroupFileDownloadTarget {
+  context: string;
+  contextKey: string;
+  conversationId: string;
+  user: typeof session.user;
+  key: string;
+  knownIds: Set<string>;
+  startedAt: number;
+  errorCount: number;
+  downloadId?: string;
+}
+interface GroupFilePreviewState {
+  key: string;
+  file: ImGroupFileResponse;
+  url: string;
+  loading: boolean;
+  failed: boolean;
+  message: string;
+}
+const groupFilePreview = ref<GroupFilePreviewState | null>(null);
+let groupFilePreviewSeq = 0;
+let groupFilePreviewController: AbortController | null = null;
+let reopenGroupFilesListAfterPreview = false;
+interface GroupFileDownloadQuery {
+  target: GroupFileDownloadTarget;
+  lifecycleId: number;
+  contextKey: string;
+  conversationId: string;
+  user: typeof session.user;
+  cancelled: Promise<{ kind: 'cancelled' }>;
+  cancel: () => void;
+  timeoutTimer?: ReturnType<typeof setTimeout>;
+}
+interface GroupFileSnapshotWaiter {
+  timer?: ReturnType<typeof setTimeout>;
+  cancel: () => void;
+}
+const pendingGroupFileSync = new Map<string, GroupFileDownloadTarget>();
+const activeGroupFileDownloadQueries = new Map<string, GroupFileDownloadQuery>();
+const activeGroupFileSnapshotWaiters = new Map<string, GroupFileSnapshotWaiter>();
+const GROUP_FILE_DOWNLOAD_POLL_MS = 800;
+const GROUP_FILE_DOWNLOAD_RECORD_WAIT_MS = 15_000;
+const GROUP_FILE_DOWNLOAD_QUERY_TIMEOUT_MS = 15_000;
+const GROUP_FILE_DOWNLOAD_QUERY_MAX_ERRORS = 3;
+let groupFileDownloadTimer: ReturnType<typeof setTimeout> | undefined;
+let groupFilesContextKey = '';
+let groupFilesRequestSeq = 0;
+let groupFileLifecycleId = 0;
+let groupFileDownloadOperationSeq = 0;
+const activeGroupFileDownloadOps = new Map<string, number>();
+
+function resetGroupFileScroll() {
+  if (groupFilesListRef.value) groupFilesListRef.value.scrollTop = 0;
+}
+
+function resetGroupFileFilters() {
+  groupFilesKeyword.value = '';
+  groupFilesType.value = 'all';
+  groupFilesLimit.value = GROUP_FILE_PAGE_SIZE;
+  resetGroupFileScroll();
+}
+
+function stopGroupFileDownloadTimer() {
+  if (groupFileDownloadTimer !== undefined) {
+    clearTimeout(groupFileDownloadTimer);
+    groupFileDownloadTimer = undefined;
+  }
+}
+
+function stopGroupFileDownloadSync() {
+  stopGroupFileDownloadTimer();
+  pendingGroupFileSync.clear();
+  for (const query of activeGroupFileDownloadQueries.values()) {
+    if (query.timeoutTimer !== undefined) {
+      clearTimeout(query.timeoutTimer);
+      query.timeoutTimer = undefined;
+    }
+    query.cancel();
+  }
+  activeGroupFileDownloadQueries.clear();
+  for (const waiter of activeGroupFileSnapshotWaiters.values()) {
+    if (waiter.timer !== undefined) {
+      clearTimeout(waiter.timer);
+      waiter.timer = undefined;
+    }
+    waiter.cancel();
+  }
+  activeGroupFileSnapshotWaiters.clear();
+}
+
+function invalidateGroupFileOperations() {
+  groupFileLifecycleId += 1;
+  activeGroupFileDownloadOps.clear();
+}
+
+function resetGroupFilesState() {
+  invalidateGroupFileOperations();
+  groupFiles.value = [];
+  groupFilesLoading.value = false;
+  groupFilesError.value = '';
+  groupFilesLoaded.value = false;
+  groupFilesDialogOpen.value = false;
+  reopenGroupFilesListAfterPreview = false;
+  releaseGroupFilePreview();
+  stopGroupFileDownloadSync();
+  groupFileDownloads.value = {};
+  resetGroupFileFilters();
+}
+
+function groupFileContext() {
   const id = activeId.value;
-  if (!id || activeKind.value !== 'team') {
-    groupFiles.value = [];
+  const user = session.user;
+  if (!id || activeKind.value !== 'team' || !user) return { key: '', id: '', user: null };
+  return { key: `${String(user.userId)}:${id}`, id, user };
+}
+
+function syncGroupFilesContext() {
+  const context = groupFileContext();
+  if (context.key === groupFilesContextKey) return { ...context, changed: false };
+  groupFilesRequestSeq += 1;
+  groupFilesContextKey = context.key;
+  resetGroupFilesState();
+  return { ...context, changed: true };
+}
+
+function isGroupFilesAccessDenied(error: unknown) {
+  return error instanceof ApiError && (error.status === 403 || error.code === 100403);
+}
+
+async function loadGroupFiles(force = false) {
+  const context = syncGroupFilesContext();
+  if (!context.key || !context.id || !context.user) return;
+  if (!force && (groupFilesLoading.value || groupFilesLoaded.value)) return;
+  const seq = ++groupFilesRequestSeq;
+  const user = context.user;
+  groupFilesLoading.value = true;
+  groupFilesError.value = '';
+  try {
+    const files = await imApi.groupFiles(context.id);
+    if (seq !== groupFilesRequestSeq || groupFilesContextKey !== context.key
+      || session.user !== user || activeId.value !== context.id || activeKind.value !== 'team') return;
+    groupFiles.value = Array.isArray(files) ? files : [];
+    groupFilesLoaded.value = true;
+    void syncCompletedGroupFileDownloads();
+  } catch (error) {
+    if (seq !== groupFilesRequestSeq || groupFilesContextKey !== context.key
+      || session.user !== user || activeId.value !== context.id || activeKind.value !== 'team') return;
+    const message = error instanceof Error && error.message ? error.message : '群文件加载失败';
+    if (isGroupFilesAccessDenied(error)) {
+      // 群级失权后移除旧列表与所有关联操作；仅保留明确提示供重试
+      groupFilesRequestSeq += 1;
+      resetGroupFilesState();
+      groupFilesError.value = message;
+      return;
+    }
+    groupFilesError.value = message;
+  } finally {
+    if (seq === groupFilesRequestSeq) groupFilesLoading.value = false;
+  }
+}
+
+function retryGroupFiles() {
+  return loadGroupFiles(true);
+}
+
+const groupFilesMatched = computed(() => filterGroupFiles(groupFiles.value, groupFilesKeyword.value, groupFilesType.value));
+const groupFilesVisible = computed(() => groupFilesMatched.value.slice(0, groupFilesLimit.value));
+const groupFilesHasMore = computed(() => groupFilesVisible.value.length < groupFilesMatched.value.length);
+
+function openGroupFilesDialog() {
+  if (!groupFiles.value.length) return;
+  resetGroupFileFilters();
+  groupFilesDialogOpen.value = true;
+}
+
+function loadMoreGroupFiles() {
+  groupFilesLimit.value += GROUP_FILE_PAGE_SIZE;
+}
+
+function clearGroupFileFilters() {
+  resetGroupFileFilters();
+}
+
+async function closeGroupFilesDialog() {
+  if (!groupFilesDialogOpen.value) return;
+  groupFilesDialogOpen.value = false;
+  await nextTick();
+  groupFilesDialogTrigger.value?.focus?.();
+}
+
+function refreshGroupFiles() {
+  return loadGroupFiles(true);
+}
+
+function groupFileTime(value?: string | null) {
+  return value ? value.slice(0, 16).replace('T', ' ') : '—';
+}
+
+watch([groupFilesKeyword, groupFilesType], () => {
+  groupFilesLimit.value = GROUP_FILE_PAGE_SIZE;
+  resetGroupFileScroll();
+});
+
+function revokeGroupFilePreviewUrl(url?: string) {
+  if (!url || !url.startsWith('blob:')) return;
+  try { URL.revokeObjectURL(url); } catch { /* 资源已释放 */ }
+}
+
+function releaseGroupFilePreview() {
+  groupFilePreviewSeq += 1;
+  groupFilePreviewController?.abort();
+  groupFilePreviewController = null;
+  if (groupFilePreview.value?.url) revokeGroupFilePreviewUrl(groupFilePreview.value.url);
+  groupFilePreview.value = null;
+}
+
+function closeGroupFilePreview() {
+  const reopen = reopenGroupFilesListAfterPreview;
+  reopenGroupFilesListAfterPreview = false;
+  releaseGroupFilePreview();
+  if (reopen) groupFilesDialogOpen.value = true;
+}
+
+function handleGroupFilePreviewImageError(event?: Event) {
+  const current = groupFilePreview.value;
+  if (!current || current.loading || current.failed) return;
+  const target = event?.target as (EventTarget & { getAttribute?: (name: string) => string | null }) | null;
+  const targetSrc = target?.getAttribute?.('src');
+  if (targetSrc && targetSrc !== current.url) return;
+  revokeGroupFilePreviewUrl(current.url);
+  groupFilePreview.value = { ...current, url: '', loading: false, failed: true, message: '图片无法显示，请重试' };
+}
+
+async function openGroupFilePreview(file: ImGroupFileResponse) {
+  const conversationId = activeId.value;
+  const user = session.user;
+  const contextKey = groupFilesContextKey;
+  if (!conversationId || activeKind.value !== 'team' || !user || !contextKey) return;
+  if (!groupFiles.value.some((item) => String(item.attachmentRefId) === String(file.attachmentRefId))) return;
+  if (!isPreviewableGroupFile(file)) {
+    showToast('该文件暂不支持预览，请下载查看');
     return;
   }
-  groupFilesLoading.value = true;
+  if (groupFilesDialogOpen.value) {
+    reopenGroupFilesListAfterPreview = true;
+    groupFilesDialogOpen.value = false;
+  }
+  releaseGroupFilePreview();
+  const seq = groupFilePreviewSeq;
+  const controller = new AbortController();
+  groupFilePreviewController = controller;
+  const sameContext = () => groupFilePreviewSeq === seq && groupFilesContextKey === contextKey
+    && activeId.value === conversationId && activeKind.value === 'team' && session.user === user;
+  groupFilePreview.value = { key: String(file.attachmentRefId), file, url: '', loading: true, failed: false, message: '' };
   try {
-    const files = await imApi.groupFiles(id);
-    if (activeId.value === id) groupFiles.value = files;
-  } catch {
-    if (activeId.value === id) groupFiles.value = [];
+    const ticket = await imApi.createGroupFileDownloadTicket(conversationId, file.attachmentRefId, 'INLINE');
+    if (!sameContext()) return;
+    const url = ticket.downloadUrl || ticket.url || imApi.attachmentDownloadUrl(ticket.ticketNo);
+    const response = await fetch(url, { credentials: 'include', signal: controller.signal });
+    if (!sameContext()) return;
+    if (!response.ok) {
+      if (response.status === 404) throw new Error('群文件不存在或已失效');
+      if (response.status === 403) throw new Error('无权预览该文件');
+      if (response.status === 410) throw new Error('预览链接已失效，请重试');
+      throw new Error('预览加载失败，请重试');
+    }
+    if (!isAllowedGroupFilePreviewMime(response.headers.get('content-type'))) {
+      throw new Error('该文件暂不支持预览，请下载查看');
+    }
+    const blob = await response.blob();
+    if (!sameContext()) return;
+    if (blob.type && !isAllowedGroupFilePreviewMime(blob.type)) {
+      throw new Error('该文件暂不支持预览，请下载查看');
+    }
+    const objectUrl = URL.createObjectURL(blob);
+    if (!sameContext()) {
+      revokeGroupFilePreviewUrl(objectUrl);
+      return;
+    }
+    groupFilePreview.value = { key: String(file.attachmentRefId), file, url: objectUrl, loading: false, failed: false, message: '' };
+  } catch (error) {
+    if (!sameContext()) return;
+    if (error instanceof DOMException && error.name === 'AbortError') return;
+    const message = error instanceof Error && error.message ? error.message : '预览加载失败，请重试';
+    groupFilePreview.value = { key: String(file.attachmentRefId), file, url: '', loading: false, failed: true, message };
   } finally {
-    if (activeId.value === id) groupFilesLoading.value = false;
+    if (groupFilePreviewController === controller) groupFilePreviewController = null;
   }
 }
-watch([activeId, activeKind], loadGroupFiles);
+
+async function retryGroupFilePreview() {
+  const current = groupFilePreview.value;
+  if (current) await openGroupFilePreview(current.file);
+}
+
+watch([activeId, activeKind, () => session.user], () => {
+  const context = syncGroupFilesContext();
+  if (!context.key) return;
+  void loadGroupFiles();
+}, { immediate: true });
+
+function groupFileDownloadKey(file: ImGroupFileResponse) {
+  return String(file.attachmentRefId);
+}
+
+function groupFileDownloadState(file: ImGroupFileResponse) {
+  return groupFileDownloads.value[groupFileDownloadKey(file)];
+}
+
+function groupFileDownloadBusy(file: ImGroupFileResponse) {
+  const state = groupFileDownloadState(file);
+  if (!state) return false;
+  if (state.phase === 'pending') return true;
+  return state.phase === 'started' && Boolean(window.workforceDesktop);
+}
+
+function groupFileDownloadLabel(file: ImGroupFileResponse) {
+  const phase = groupFileDownloadState(file)?.phase;
+  if (phase === 'pending') return '准备下载…';
+  if (phase === 'started') return '已发起下载';
+  if (phase === 'done') return '已下载';
+  if (phase === 'failed') return '下载失败';
+  return '';
+}
+
+function canOpenGroupFileLocation(file: ImGroupFileResponse) {
+  const state = groupFileDownloadState(file);
+  return Boolean(window.workforceDesktop) && state?.phase === 'done' && Boolean(state.downloadId);
+}
+
+async function openGroupFileFolder(file: ImGroupFileResponse) {
+  const desktop = window.workforceDesktop;
+  const state = groupFileDownloadState(file);
+  if (!desktop || !state || state.phase !== 'done' || !state.downloadId) return;
+  const downloadId = state.downloadId;
+  const contextKey = groupFilesContextKey;
+  const lifecycleId = groupFileLifecycleId;
+  const context = await currentContext();
+  if (!context) {
+    showToast('下载记录不可用');
+    return;
+  }
+  if (groupFilesContextKey !== contextKey || groupFileLifecycleId !== lifecycleId
+    || groupFileDownloadState(file)?.downloadId !== downloadId) return;
+  try {
+    await desktop.openDownload(context, downloadId, true);
+  } catch (error) {
+    showToast(error instanceof Error && error.message ? error.message : '打开文件位置失败');
+  }
+}
+
+function scheduleGroupFileDownloadSync() {
+  if (groupFileDownloadTimer !== undefined || pendingGroupFileSync.size === 0) return;
+  groupFileDownloadTimer = setTimeout(() => {
+    groupFileDownloadTimer = undefined;
+    syncGroupFileDownloads();
+  }, GROUP_FILE_DOWNLOAD_POLL_MS);
+}
+
+function failGroupFileDownloadTarget(target: GroupFileDownloadTarget, message: string) {
+  if (pendingGroupFileSync.get(target.key) !== target) return;
+  groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'failed', error: message } };
+  pendingGroupFileSync.delete(target.key);
+  showToast(message);
+}
+
+async function runGroupFileDownloadQuery(query: GroupFileDownloadQuery, desktop: NonNullable<typeof window.workforceDesktop>) {
+  const { target } = query;
+  const sameQuery = () => activeGroupFileDownloadQueries.get(target.key) === query
+    && pendingGroupFileSync.get(target.key) === target
+    && groupFileLifecycleId === query.lifecycleId
+    && groupFilesContextKey === query.contextKey
+    && activeId.value === query.conversationId
+    && session.user === query.user;
+  let resolveTimeout!: (value: { kind: 'timeout' }) => void;
+  const timeout = new Promise<{ kind: 'timeout' }>((resolve) => { resolveTimeout = resolve; });
+  query.timeoutTimer = setTimeout(() => resolveTimeout({ kind: 'timeout' }), GROUP_FILE_DOWNLOAD_QUERY_TIMEOUT_MS);
+  try {
+    const result = await Promise.race([
+      desktop.downloads(target.context).then(
+        (rows) => ({ kind: 'rows' as const, rows }),
+        () => ({ kind: 'error' as const }),
+      ),
+      timeout,
+      query.cancelled,
+    ]);
+    if (query.timeoutTimer !== undefined) {
+      clearTimeout(query.timeoutTimer);
+      query.timeoutTimer = undefined;
+    }
+    if (!sameQuery() || result.kind === 'cancelled') return;
+    if (result.kind === 'timeout') {
+      if (target.downloadId) return;
+      if (Date.now() - target.startedAt >= GROUP_FILE_DOWNLOAD_RECORD_WAIT_MS) {
+        failGroupFileDownloadTarget(target, '下载状态查询超时，请重试');
+      }
+      return;
+    }
+    if (result.kind === 'error' || !Array.isArray(result.rows)) {
+      target.errorCount += 1;
+      if (target.errorCount >= GROUP_FILE_DOWNLOAD_QUERY_MAX_ERRORS) {
+        failGroupFileDownloadTarget(target, '下载状态查询失败，请重试');
+      }
+      return;
+    }
+    const rows = result.rows;
+    target.errorCount = 0;
+    const current = target.downloadId
+      ? rows.find((row: any) => row && String(row.id) === target.downloadId)
+      : rows
+        .filter((row: any) => row && row.direction === 'download'
+          && String(row.attachmentRefId ?? '') === target.key
+          && !target.knownIds.has(String(row.id)))
+        .sort((a: any, b: any) => Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0))[0];
+    if (!current) {
+      if (target.downloadId) {
+        failGroupFileDownloadTarget(target, '下载任务不存在，请重试');
+      } else if (Date.now() - target.startedAt >= GROUP_FILE_DOWNLOAD_RECORD_WAIT_MS) {
+        failGroupFileDownloadTarget(target, '下载任务未创建，请重试');
+      }
+      return;
+    }
+    const status = String(current.status ?? '');
+    const downloadId = String(current.id);
+    target.downloadId = downloadId;
+    if (status === 'done') {
+      groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'done', downloadId } };
+      pendingGroupFileSync.delete(target.key);
+    } else if (status === 'failed' || status === 'cancelled') {
+      failGroupFileDownloadTarget(target, '下载失败，请重试');
+    } else {
+      groupFileDownloads.value = { ...groupFileDownloads.value, [target.key]: { phase: 'started', downloadId } };
+    }
+  } finally {
+    if (query.timeoutTimer !== undefined) {
+      clearTimeout(query.timeoutTimer);
+      query.timeoutTimer = undefined;
+    }
+    if (activeGroupFileDownloadQueries.get(target.key) === query) activeGroupFileDownloadQueries.delete(target.key);
+    if (pendingGroupFileSync.size === 0) stopGroupFileDownloadTimer();
+    else if (groupFileDownloadTimer === undefined) scheduleGroupFileDownloadSync();
+  }
+}
+
+function syncGroupFileDownloads() {
+  const desktop = window.workforceDesktop;
+  if (!desktop) {
+    stopGroupFileDownloadSync();
+    return;
+  }
+  for (const target of [...pendingGroupFileSync.values()]) {
+    if (pendingGroupFileSync.get(target.key) !== target) continue;
+    if (activeGroupFileDownloadQueries.has(target.key)) continue;
+    if (groupFilesContextKey !== target.contextKey || activeId.value !== target.conversationId || session.user !== target.user) {
+      pendingGroupFileSync.delete(target.key);
+      continue;
+    }
+    let cancel!: () => void;
+    const cancelled = new Promise<{ kind: 'cancelled' }>((resolve) => { cancel = () => resolve({ kind: 'cancelled' }); });
+    const query: GroupFileDownloadQuery = {
+      target,
+      lifecycleId: groupFileLifecycleId,
+      contextKey: groupFilesContextKey,
+      conversationId: activeId.value,
+      user: session.user,
+      cancelled,
+      cancel,
+    };
+    activeGroupFileDownloadQueries.set(target.key, query);
+    void runGroupFileDownloadQuery(query, desktop);
+  }
+  if (pendingGroupFileSync.size > 0) scheduleGroupFileDownloadSync();
+  else stopGroupFileDownloadTimer();
+}
+
+async function syncCompletedGroupFileDownloads() {
+  const desktop = window.workforceDesktop;
+  if (!desktop) return;
+  const lifecycleId = groupFileLifecycleId;
+  const context = await currentContext();
+  if (!context) return;
+  const contextKey = groupFilesContextKey;
+  const user = session.user;
+  const rows = await desktop.downloads(context).catch(() => null);
+  if (!rows || groupFileLifecycleId !== lifecycleId || groupFilesContextKey !== contextKey || session.user !== user) return;
+  if (await currentContext() !== context) return;
+  const next = { ...groupFileDownloads.value };
+  let changed = false;
+  for (const file of groupFiles.value) {
+    const key = groupFileDownloadKey(file);
+    if (next[key] && next[key].phase !== 'done') continue;
+    const done = rows
+      .filter((row: any) => row && row.direction === 'download'
+        && String(row.attachmentRefId ?? '') === key && String(row.status) === 'done')
+      .sort((a: any, b: any) => Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0))[0];
+    if (done && next[key]?.downloadId !== String(done.id)) {
+      next[key] = { phase: 'done', downloadId: String(done.id) };
+      changed = true;
+    }
+  }
+  if (changed) groupFileDownloads.value = next;
+}
+
+type GroupFileSnapshotResult =
+  | { kind: 'rows'; rows: any[] }
+  | { kind: 'error' }
+  | { kind: 'timeout' }
+  | { kind: 'cancelled' };
+
+async function queryGroupFileDownloadSnapshot(
+  key: string,
+  desktop: NonNullable<typeof window.workforceDesktop>,
+  context: any,
+): Promise<GroupFileSnapshotResult> {
+  let cancel!: () => void;
+  const cancelled = new Promise<GroupFileSnapshotResult>((resolve) => {
+    cancel = () => resolve({ kind: 'cancelled' });
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<GroupFileSnapshotResult>((resolve) => {
+    timer = setTimeout(() => resolve({ kind: 'timeout' }), GROUP_FILE_DOWNLOAD_QUERY_TIMEOUT_MS);
+  });
+  const waiter: GroupFileSnapshotWaiter = { timer, cancel };
+  activeGroupFileSnapshotWaiters.set(key, waiter);
+  try {
+    return await Promise.race([
+      desktop.downloads(context).then(
+        (rows) => ({ kind: 'rows' as const, rows }),
+        () => ({ kind: 'error' as const }),
+      ),
+      timeout,
+      cancelled,
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (activeGroupFileSnapshotWaiters.get(key) === waiter) activeGroupFileSnapshotWaiters.delete(key);
+  }
+}
 
 async function downloadGroupFile(file: ImGroupFileResponse) {
+  const key = groupFileDownloadKey(file);
+  if (groupFileDownloadBusy(file)) return;
+  const conversationId = activeId.value;
+  const user = session.user;
+  const contextKey = groupFilesContextKey;
+  const lifecycleId = groupFileLifecycleId;
+  if (!conversationId || activeKind.value !== 'team' || !user || !contextKey) return;
+  const operationId = ++groupFileDownloadOperationSeq;
+  activeGroupFileDownloadOps.set(key, operationId);
+  const sameContext = () => groupFileLifecycleId === lifecycleId
+    && activeGroupFileDownloadOps.get(key) === operationId
+    && groupFilesContextKey === contextKey && activeId.value === conversationId
+    && activeKind.value === 'team' && session.user === user;
+  groupFileDownloads.value = { ...groupFileDownloads.value, [key]: { phase: 'pending' } };
   try {
-    const ticket = await imApi.createGroupFileDownloadTicket(file.conversationId, file.attachmentRefId);
+    const ticket = await imApi.createGroupFileDownloadTicket(conversationId, file.attachmentRefId, 'ATTACHMENT');
+    if (!sameContext()) return;
     const url = ticket.downloadUrl || ticket.url || imApi.attachmentDownloadUrl(ticket.ticketNo);
-    await downloadFile(url);
+    const desktop = window.workforceDesktop;
+    if (desktop) {
+      const context = await currentContext();
+      if (!sameContext()) return;
+      if (!context) throw new Error('下载记录不可用，请重新登录');
+      const snapshot = await queryGroupFileDownloadSnapshot(key, desktop, context);
+      if (!sameContext() || snapshot.kind === 'cancelled') return;
+      if (snapshot.kind === 'timeout') throw new Error('下载记录查询超时，请重试');
+      if (snapshot.kind !== 'rows' || !Array.isArray(snapshot.rows)) throw new Error('下载记录不可用，请重试');
+      const knownIds = new Set(snapshot.rows.map((row) => String(row.id)));
+      await downloadFile(url, { attachmentRefId: key });
+      if (!sameContext()) return;
+      groupFileDownloads.value = { ...groupFileDownloads.value, [key]: { phase: 'started' } };
+      pendingGroupFileSync.set(key, {
+        context, contextKey, conversationId, user, key, knownIds,
+        startedAt: Date.now(), errorCount: 0,
+      });
+      showToast('下载已发起');
+      void syncGroupFileDownloads();
+    } else {
+      await downloadFile(url);
+      if (!sameContext()) return;
+      groupFileDownloads.value = { ...groupFileDownloads.value, [key]: { phase: 'started' } };
+      showToast('下载已发起，请在浏览器下载中查看');
+    }
   } catch (error) {
-    showToast(error instanceof Error ? error.message : '下载失败');
+    if (!sameContext()) return;
+    const message = error instanceof Error && error.message ? error.message : '下载失败';
+    groupFileDownloads.value = { ...groupFileDownloads.value, [key]: { phase: 'failed', error: message } };
+    showToast(message);
   }
-}
-function formatSize(bytes?: number | null) {
-  if (!bytes) return '';
-  if (bytes < 1024) return `${bytes}B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
 }
 
 /* ---------- 批次④：查看全部成员 ---------- */
@@ -1274,6 +1845,9 @@ watch(activeId, async (id) => {
 onBeforeUnmount(() => {
   cancelPrivateLaunch();
   saveScrollPosition();
+  releaseGroupFilePreview();
+  stopGroupFileDownloadSync();
+  invalidateGroupFileOperations();
   resizeCleanup?.();
 });
 </script>
@@ -1620,13 +2194,20 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- 群文件：有内容才出现，空分区不占位 -->
-      <section v-if="activeKind === 'team' && (groupFilesLoading || groupFiles.length)" class="im-group">
-        <h4 class="im-group-title">文件<em v-if="groupFiles.length">{{ groupFiles.length }}</em></h4>
-        <div v-if="groupFilesLoading" class="im-files">
+      <!-- 群文件：成功为空时不占位；加载中/失败/有数据时展示 -->
+      <section v-if="activeKind === 'team' && (groupFilesLoading || groupFilesError || groupFiles.length)" class="im-group">
+        <div class="im-group-head">
+          <h4 class="im-group-title">文件<em v-if="groupFiles.length">{{ groupFiles.length }}</em></h4>
+          <button v-if="groupFiles.length" ref="groupFilesDialogTrigger" type="button" class="im-group-link" @click="openGroupFilesDialog">查看全部</button>
+        </div>
+        <div v-if="groupFilesError" class="im-files-error" role="alert">
+          <span>{{ groupFilesError }}</span>
+          <button type="button" :disabled="groupFilesLoading" @click="retryGroupFiles">{{ groupFilesLoading ? '重试中…' : '重试' }}</button>
+        </div>
+        <div v-if="groupFilesLoading && !groupFiles.length" class="im-files" :aria-busy="true">
           <span v-for="n in 3" :key="`file-skeleton-${n}`" class="im-skeleton im-skeleton-line" style="height: 40px" />
         </div>
-        <div v-else class="im-files">
+        <div v-else-if="groupFiles.length" class="im-files">
           <button
             v-for="f in groupFiles.slice(0, 4)" :key="String(f.attachmentRefId)" type="button"
             class="im-file-item" @click="downloadGroupFile(f)"
@@ -1893,6 +2474,120 @@ onBeforeUnmount(() => {
           <HubButton variant="danger" :disabled="leaveConfirming" @click="leaveActiveGroup">
             {{ leaveConfirming ? '退出中…' : '确认退出' }}
           </HubButton>
+        </footer>
+      </div>
+    </HubDialog>
+
+    <!-- 群文件完整列表 -->
+    <HubDialog v-if="groupFilesDialogOpen" title-id="im-group-files-title" @close="closeGroupFilesDialog">
+      <div class="im-dialog im-group-files-dialog">
+        <header class="im-dialog-head">
+          <h2 id="im-group-files-title">群文件<em v-if="groupFiles.length" class="im-group-files-total">{{ groupFiles.length }}</em></h2>
+          <div class="im-dialog-head-actions">
+            <button type="button" class="im-icon-btn" aria-label="刷新群文件" title="刷新群文件" :disabled="groupFilesLoading" @click="refreshGroupFiles">
+              <RefreshCw :size="15" :stroke-width="2" :class="{ 'im-group-files-spinning': groupFilesLoading }" />
+            </button>
+            <button type="button" class="im-icon-btn" aria-label="关闭群文件列表" title="关闭群文件列表" @click="closeGroupFilesDialog">
+              <X :size="15" />
+            </button>
+          </div>
+        </header>
+        <div v-if="groupFilesError" class="im-files-error" role="alert">
+          <span>{{ groupFilesError }}</span>
+          <button type="button" :disabled="groupFilesLoading" @click="retryGroupFiles">{{ groupFilesLoading ? '重试中…' : '重试' }}</button>
+        </div>
+        <div class="im-group-files-body">
+          <p v-if="groupFilesLoading && !groupFiles.length" class="im-group-files-state" role="status">正在加载群文件…</p>
+          <p v-else-if="!groupFilesLoading && !groupFiles.length && !groupFilesError" class="im-group-files-state">暂无群文件</p>
+          <template v-else-if="groupFiles.length">
+            <div class="im-group-files-toolbar">
+              <label class="im-search im-group-files-search">
+                <Search :size="14" :stroke-width="2" />
+                <input v-model="groupFilesKeyword" type="search" aria-label="搜索群文件" placeholder="搜索文件名" />
+              </label>
+              <div class="im-file-type-filters" role="tablist" aria-label="文件类型筛选">
+                <button
+                  v-for="option in GROUP_FILE_TYPE_OPTIONS" :key="option.value" type="button" role="tab"
+                  class="im-filter-chip" :class="{ active: groupFilesType === option.value }"
+                  :aria-selected="groupFilesType === option.value" :aria-pressed="groupFilesType === option.value"
+                  @click="groupFilesType = option.value"
+                >{{ option.label }}</button>
+              </div>
+            </div>
+            <p class="im-group-files-summary" role="status">
+              <span>匹配 {{ groupFilesMatched.length }} 个 · 已展示 {{ groupFilesVisible.length }} 个</span>
+              <button v-if="groupFilesKeyword || groupFilesType !== 'all'" type="button" class="im-group-link" aria-label="清空文件筛选" @click="clearGroupFileFilters">清空筛选</button>
+            </p>
+            <div v-if="!groupFilesMatched.length" class="im-group-files-state" role="status">
+              无匹配文件
+              <button type="button" class="im-group-file-btn" @click="clearGroupFileFilters">清空筛选</button>
+            </div>
+            <div v-else ref="groupFilesListRef" class="im-group-files-list">
+              <div
+                v-for="f in groupFilesVisible" :key="String(f.attachmentRefId)" class="im-group-file-row"
+                :data-attachment-ref-id="String(f.attachmentRefId)"
+              >
+                <span class="im-file-icon"><FileText :size="15" :stroke-width="2" /></span>
+                <div class="im-group-file-main">
+                  <strong :title="f.displayName">{{ f.displayName || '未命名文件' }}</strong>
+                  <small>{{ formatSize(f.fileSize) }} · {{ f.uploaderName || '—' }} · {{ groupFileTime(f.createdAt) }}</small>
+                </div>
+                <div class="im-group-file-actions">
+                  <span
+                    v-if="groupFileDownloadState(f)" class="im-group-file-status"
+                    :class="`is-${groupFileDownloadState(f)!.phase}`"
+                    :title="groupFileDownloadState(f)?.error || undefined"
+                  >{{ groupFileDownloadLabel(f) }}</span>
+                  <button
+                    v-if="isPreviewableGroupFile(f)" type="button" class="im-group-file-btn"
+                    :aria-label="`预览 ${f.displayName || ''}`" @click="openGroupFilePreview(f)"
+                  >预览</button>
+                  <button
+                    type="button" class="im-group-file-btn" :disabled="groupFileDownloadBusy(f)"
+                    @click="downloadGroupFile(f)"
+                  >{{ groupFileDownloadState(f)?.phase === 'failed' ? '重试' : '下载' }}</button>
+                  <button
+                    v-if="canOpenGroupFileLocation(f)" type="button" class="im-group-file-btn"
+                    @click="openGroupFileFolder(f)"
+                  >打开所在文件夹</button>
+                </div>
+              </div>
+            </div>
+            <div v-if="groupFilesHasMore" class="im-group-files-more">
+              <button type="button" class="im-group-file-btn" @click="loadMoreGroupFiles">加载更多（剩余 {{ groupFilesMatched.length - groupFilesVisible.length }} 个）</button>
+            </div>
+          </template>
+        </div>
+        <footer class="im-dialog-foot">
+          <HubButton size="sm" @click="closeGroupFilesDialog">关闭</HubButton>
+        </footer>
+      </div>
+    </HubDialog>
+
+    <!-- 群文件图片预览 -->
+    <HubDialog v-if="groupFilePreview" title-id="im-group-file-preview-title" @close="closeGroupFilePreview">
+      <div class="im-dialog im-group-file-preview-dialog">
+        <header class="im-dialog-head">
+          <h2 id="im-group-file-preview-title" :title="groupFilePreview.file.displayName">{{ groupFilePreview.file.displayName || '图片预览' }}</h2>
+          <button type="button" class="im-icon-btn" aria-label="关闭图片预览" title="关闭图片预览" @click="closeGroupFilePreview">
+            <X :size="15" />
+          </button>
+        </header>
+        <div class="im-group-file-preview-body">
+          <p v-if="groupFilePreview.loading" class="im-group-files-state" role="status">正在加载预览…</p>
+          <div v-else-if="groupFilePreview.failed" class="im-group-file-preview-error" role="alert">
+            <span>{{ groupFilePreview.message || '预览加载失败，请重试' }}</span>
+            <button type="button" class="im-group-file-btn" @click="retryGroupFilePreview">重试预览</button>
+          </div>
+          <img
+            v-else-if="groupFilePreview.url" :src="groupFilePreview.url"
+            :alt="groupFilePreview.file.displayName || '图片预览'"
+            @error="handleGroupFilePreviewImageError"
+          />
+        </div>
+        <footer class="im-dialog-foot">
+          <HubButton size="sm" :disabled="groupFileDownloadBusy(groupFilePreview.file)" @click="downloadGroupFile(groupFilePreview.file)">下载文件</HubButton>
+          <HubButton size="sm" variant="primary" @click="closeGroupFilePreview">关闭</HubButton>
         </footer>
       </div>
     </HubDialog>

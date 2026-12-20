@@ -52,3 +52,12 @@ it('文件浏览的当前目录、面包屑和文件归属目录均保留雪花 
   expect(browser.breadcrumbs[0].parentFolderId).toBe('9007199254740995');
   expect(browser.files[0].folderId).toBe('9007199254740993');
 });
+
+it('群文件下载票据传当前会话与附件标识，默认 ATTACHMENT，可显式申请 INLINE 预览票据', async () => {
+  const fetcher = mockFetch('{"ticketNo":"IMDL1","downloadUrl":"/api/employee/im/attachments/download/IMDL1"}');
+  await imApi.createGroupFileDownloadTicket('9007199254740993', '9007199254740995');
+  expect(fetcher.mock.calls[0][0]).toBe('/api/employee/im/group-conversations/9007199254740993/files/9007199254740995/download-tickets');
+  expect(JSON.parse(fetcher.mock.calls[0][1]!.body as string)).toEqual({ downloadType: 'ATTACHMENT' });
+  await imApi.createGroupFileDownloadTicket('9007199254740993', '9007199254740995', 'INLINE');
+  expect(JSON.parse(fetcher.mock.calls[1][1]!.body as string)).toEqual({ downloadType: 'INLINE' });
+});
