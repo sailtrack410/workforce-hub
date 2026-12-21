@@ -281,6 +281,27 @@ test('已有同名文件、并行同名下载、暂停和取消均安全避让�
   } finally { r.cleanup(); }
 });
 
+test('Review04 已显示失败且尚未 done 的下载，退出重登同账号后仍可重试', async () => {
+  const r = await runtime();
+  try {
+    await r.invoke('cache:bind-account');
+    const initial = await r.invoke('cache:context');
+    const url = '/api/employee/files/download/DL241';
+    const first = downloadItem(url, 'interrupted.txt');
+    await r.invoke('desktop:download', url, { attachmentRefId: '804' });
+    r.session.emit('will-download', {}, first);
+    first.emit('updated', {}, 'interrupted');
+    const [row] = r.invoke('downloads:list', initial);
+    assert.equal(row.status, 'failed');
+    await r.invoke('cache:logout');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const after = r.invoke('downloads:list', ctx).find(x => x.id === row.id);
+    assert.equal(after?.status, 'failed', '退出时的资源回收不等同于用户主动取消失败任务');
+    await r.invoke('desktop:download', '/api/employee/files/download/DL242', { attachmentRefId: '804', retryOf: row.id });
+  } finally { r.cleanup(); }
+});
+
 test('下载重试沿用同一任务记录，启动失败保留失败项，成功后记录实际路径且不跨账号写回', async () => {
   const r = await runtime();
   try {
@@ -757,5 +778,39 @@ test('等待下载响应超时后释放重试占用并丢弃迟到事件，期�
     manual.emit('done', {}, 'completed');
     const final = r.invoke('downloads:list', context).find(row => row.id === failed.id);
     assert.deepEqual([final.status, final.savePath], ['done', path.join(r.dir, 'slow.txt')]);
+  } finally { r.cleanup(); }
+});
+
+test('失败任务退出切换其他账号再返回原账号仍可重试，迟到旧回调不影响新结果', async () => {
+  const r = await runtime();
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const first = downloadItem('/api/employee/files/download/DL321', 'slow.txt');
+    await r.invoke('desktop:download', '/api/employee/files/download/DL321', { attachmentRefId: '821' });
+    r.session.emit('will-download', {}, first);
+    first.emit('updated', {}, 'interrupted');
+    const initial = await r.invoke('cache:context');
+    const [failed] = r.invoke('downloads:list', initial);
+    assert.equal(failed.status, 'failed');
+    await r.invoke('cache:logout');
+    r.setUser({ userId: '1002', displayName: 'Fixture B' });
+    await r.invoke('cache:bind-account');
+    const contextB = await r.invoke('cache:context');
+    assert.deepEqual(r.invoke('downloads:list', contextB), []);
+    await r.invoke('cache:logout');
+    r.setUser({ userId: '1001', loginName: 'fixture-a', displayName: 'Fixture A' });
+    await r.invoke('cache:bind-account');
+    const contextA = await r.invoke('cache:context');
+    assert.deepEqual(r.invoke('downloads:list', contextA).map(row => [row.id, row.status]), [[failed.id, 'failed']]);
+    const retryUrl = '/api/employee/files/download/DL322';
+    await r.invoke('desktop:download', retryUrl, { attachmentRefId: '821', retryOf: failed.id });
+    const second = downloadItem(retryUrl, 'slow.txt');
+    r.session.emit('will-download', {}, second);
+    assert.equal(second.target, path.join(r.dir, 'slow.txt'));
+    second.emit('done', {}, 'completed');
+    first.emit('updated', {}, 'progressing');
+    const done = r.invoke('downloads:list', contextA);
+    assert.deepEqual(done.map(row => [row.id, row.status, row.savePath]), [[failed.id, 'done', path.join(r.dir, 'slow.txt')]]);
   } finally { r.cleanup(); }
 });

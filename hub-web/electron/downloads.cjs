@@ -112,6 +112,15 @@ class Downloads {
     if (this.active.has(id)) throw new Error('请先取消传输');
     this.store.discard(scope, id);
   }
-  cancelAll() { for (const { item } of this.active.values()) item.cancel(); }
+  cancelAll() {
+    for (const entry of this.active.values()) {
+      if (entry.record.status === 'failed') {
+        entry.retired = true;
+        entry.record.status = 'failed';
+        this.store.save(entry.scope, entry.record.id, entry.record);
+      }
+      entry.item.cancel();
+    }
+  }
 }
 module.exports = { Downloads };

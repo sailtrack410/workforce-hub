@@ -58,3 +58,16 @@ test('中断重试等待旧任务取消真正完成后再返回', async () => {
     assert.deepEqual(downloads.list('a').map(row => [row.id, row.status]), [[id, 'failed']]);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+test('退出清理保留失败状态，用户主动取消与迟到取消回调不改变失败语义', () => fixture((downloads, store) => {
+  const failed = item('failed.txt', '/downloads/failed.txt'); const failedId = downloads.attach('a', failed);
+  failed.emit('updated', {}, 'interrupted');
+  const active = item('active.txt', '/downloads/active.txt'); const activeId = downloads.attach('a', active);
+  downloads.control('a', activeId, 'cancel');
+  const expected = { [failedId]: 'failed', [activeId]: 'cancelled' };
+  assert.deepEqual(Object.fromEntries(downloads.list('a').map(row => [row.id, row.status])), expected);
+  downloads.cancelAll();
+  assert.deepEqual(Object.fromEntries(downloads.list('a').map(row => [row.id, row.status])), expected);
+  failed.emit('done', {}, 'cancelled');
+  assert.deepEqual(Object.fromEntries(new Downloads(store).list('a').map(row => [row.id, row.status])), expected);
+  assert.deepEqual(new Downloads(store).list('b'), []);
+}));
