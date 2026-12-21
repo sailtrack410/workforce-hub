@@ -267,3 +267,47 @@ it('ReviewB2扩展 超时后手动重试成功，旧票据迟到完成不重复�
   expect(download).toHaveBeenCalledTimes(1);
   expect(isDownloadRetryPending(row.id)).toBe(true);
 });
+
+it.each(['同一登录', '重登后旧票据成功', '重登后旧票据失败'] as const)('ReviewC 批量下载第 2 项换票期间：%s', async scenario => {
+  let context = 'login-a-1';
+  Object.assign(window.workforceDesktop!, { cacheContext: async () => context });
+  const view = setup();
+  const ids = ['101', '102', '103', '104'];
+  view.browser.value = { breadcrumbs: [], folders: [], files: ids.map(attachmentRefId => ({
+    attachmentRefId, displayName: attachmentRefId + '.txt', fileSize: 128,
+  })) };
+  view.toggleAll();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let reached!: () => void;
+  const second = new Promise<void>(resolve => { reached = resolve; });
+  const tickets = vi.mocked(fileApi.createDownloadTicket);
+  tickets.mockImplementation(async id => {
+    if (String(id) === ids[1]) {
+      reached();
+      await held;
+      if (scenario === '重登后旧票据失败') throw new Error('旧请求失败');
+    }
+    return { ticketNo: 'DL' + id } as Awaited<ReturnType<typeof fileApi.createDownloadTicket>>;
+  });
+  try {
+    const batch = view.downloadSelected();
+    await second;
+    expect(download).toHaveBeenCalledTimes(1);
+    const sameLogin = scenario === '同一登录';
+    if (!sameLogin) context = 'login-a-2';
+    release();
+    await batch;
+    expect({
+      requested: tickets.mock.calls.map(([id]) => String(id)),
+      started: download.mock.calls.map(([, meta, session]) => [meta.attachmentRefId, session]),
+    }).toEqual({
+      requested: sameLogin ? ids : ids.slice(0, 2),
+      started: (sameLogin ? ids : ids.slice(0, 1)).map(id => [id, 'login-a-1']),
+    });
+    expect(state.toastShow).not.toHaveBeenCalled();
+  } finally {
+    release();
+    tickets.mockReset();
+  }
+});

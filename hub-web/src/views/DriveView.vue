@@ -220,10 +220,10 @@ function requestDownloadTicket(attachmentRefId: EmployeeFileResponse['attachment
     );
   });
 }
-async function download(file: EmployeeFileResponse, retryOf?: string) {
+async function download(file: EmployeeFileResponse, retryOf?: string, batchContext?: string) {
   menu.value = null;
   const bound = typeof window.workforceDesktop?.cacheContext === 'function';
-  const context = bound ? await currentContext() : null;
+  const context = batchContext ?? (bound ? await currentContext() : null);
   if (bound && !context) return;
   const retryToken = retryOf ? startDownloadRetry(retryOf) : null;
   if (retryOf && !retryToken) return;
@@ -254,7 +254,18 @@ async function download(file: EmployeeFileResponse, retryOf?: string) {
     fail(cause, '下载失败');
   }
 }
-async function downloadSelected() { for (const file of selectedFiles.value) await download(file); }
+async function downloadSelected() {
+  const bound = typeof window.workforceDesktop?.cacheContext === 'function';
+  let batchContext: string | undefined;
+  for (const file of selectedFiles.value) {
+    if (bound) {
+      const current = await currentContext();
+      if (!current || (batchContext !== undefined && current !== batchContext)) return;
+      batchContext ??= current;
+    }
+    await download(file, undefined, batchContext);
+  }
+}
 async function batchAction(action: 'delete' | 'move' | 'restore', rows: EmployeeFileResponse[]) {
   if (saving.value) return;
   saving.value = true;
