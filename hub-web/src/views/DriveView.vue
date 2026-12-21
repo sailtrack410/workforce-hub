@@ -12,7 +12,7 @@ import { useToast } from '@/composables/useToast';
 import { useSessionStore } from '@/stores/session';
 import { currentContext } from '@/services/localData';
 import { useDriveBrowser, fileKind, formatSize, type DriveSection } from '@/services/drive';
-import { transferRecords, refreshTransfers, startDriveUpload, controlTransfer, clearCompletedTransfers, type TransferRecord } from '@/services/transfers';
+import { transferRecords, refreshTransfers, startDriveUpload, controlTransfer, clearCompletedTransfers, beginDownloadRetry, refreshDownloadRetry, cancelDownloadRetry, isDownloadRetryPending, type TransferRecord } from '@/services/transfers';
 import HubButton from '@/components/base/HubButton.vue';
 import HubDialog from '@/components/base/HubDialog.vue';
 import HubEmpty from '@/components/base/HubEmpty.vue';
@@ -201,6 +201,8 @@ async function submitFolder() {
 }
 async function download(file: EmployeeFileResponse, retryOf?: string) {
   menu.value = null;
+  if (retryOf && !beginDownloadRetry(retryOf)) return;
+  let launched = false;
   try {
     const ticket = await fileApi.createDownloadTicket(file.attachmentRefId, 'SINGLE');
     const url = fileApi.downloadUrl(ticket.ticketNo);
@@ -208,8 +210,13 @@ async function download(file: EmployeeFileResponse, retryOf?: string) {
     if (retryOf) metadata.retryOf = retryOf;
     if (window.workforceDesktop) await window.workforceDesktop.download(url, metadata);
     else await downloadFile(url);
+    launched = true;
+    if (retryOf) refreshDownloadRetry(retryOf);
     remember(file); await refreshTransfers();
-  } catch (cause) { fail(cause, '下载失败'); }
+  } catch (cause) {
+    if (retryOf && !launched) cancelDownloadRetry(retryOf);
+    fail(cause, '下载失败');
+  }
 }
 async function downloadSelected() { for (const file of selectedFiles.value) await download(file); }
 async function batchAction(action: 'delete' | 'move' | 'restore', rows: EmployeeFileResponse[]) {
@@ -234,7 +241,7 @@ function statusLabel(row: TransferRecord) {
   return row.status === 'done' ? '已完成' : row.status === 'paused' ? '已暂停' : row.status === 'cancelled' ? '已取消' : row.status === 'failed' ? (row.direction === 'upload' ? '上传失败' : '下载失败') : row.direction === 'upload' ? '上传中' : '下载中';
 }
 async function transferAction(row: TransferRecord, action: 'pause' | 'resume' | 'cancel' | 'open' | 'location') {
-  if (transferBusy.value.includes(row.id)) return;
+  if (transferBusy.value.includes(row.id) || (action === 'resume' && row.direction === 'download' && row.status === 'failed' && isDownloadRetryPending(row.id))) return;
   transferBusy.value.push(row.id);
   try {
     if (action === 'open' || action === 'location') {
@@ -301,7 +308,7 @@ onBeforeUnmount(() => { window.clearInterval(poll); document.removeEventListener
       <template v-else>
         <div class="dv-transfer-tabs" role="tablist" aria-label="传输类型"><button v-for="tab in ([{ id: 'all', label: '全部' }, { id: 'upload', label: '上传' }, { id: 'download', label: '下载' }] as const)" :key="tab.id" role="tab" :aria-selected="transferTab === tab.id" :class="{ active: transferTab === tab.id }" @click="transferTab = tab.id">{{ tab.label }} {{ transferRecords.filter(row => tab.id === 'all' || row.direction === tab.id).length }}</button></div>
         <div class="dv-transfer-toolbar"><span>进行中 {{ activeTransfers.length }} 项</span><span class="dv-spacer" /><HubButton variant="ghost" size="sm" :disabled="!activeTransfers.length" @click="pauseAll">全部暂停</HubButton><HubButton variant="ghost" size="sm" :disabled="!transferRecords.some(row => row.status === 'done' || row.status === 'cancelled')" @click="clearCompleted">清除已完成</HubButton></div>
-        <div class="dv-transfer-list"><HubEmpty v-if="!visibleTransfers.length" title="暂无传输记录" /><article v-for="row in visibleTransfers" :key="row.id" class="dv-transfer-row"><span class="dv-file-badge dv-badge-blue"><FileText :size="20" /></span><div class="dv-transfer-body"><div class="dv-transfer-title"><strong>{{ row.fileName }}</strong><span :class="['dv-status', `dv-status-${row.status}`]">{{ statusLabel(row) }}</span></div><small>{{ row.direction === 'upload' ? '上传至 ' + (allFolders.find(folder => String(folder.folderId) === String(row.folderId))?.folderName || '我的文件') : row.savePath || '下载文件' }}</small><progress v-if="['pending', 'paused'].includes(row.status || '')" :class="{ paused: row.status === 'paused' }" :value="progress(row)" max="100" :aria-label="`${row.fileName}传输进度`" /><small v-if="row.status === 'pending' || row.status === 'paused'">{{ formatSize(row.received || 0) }} / {{ formatSize(row.fileSize) }} · {{ progress(row) }}%</small><small v-else-if="row.status === 'failed'" class="dv-failed">{{ row.error || '传输中断' }}</small><small v-else>{{ formatSize(row.fileSize) }}</small></div><div class="dv-transfer-actions"><template v-if="row.status === 'pending'"><button :disabled="transferBusy.includes(row.id)" @click="transferAction(row, 'pause')">暂停</button><button :disabled="transferBusy.includes(row.id)" @click="transferAction(row, 'cancel')">取消</button></template><template v-else-if="row.status === 'paused' || row.status === 'failed'"><button :disabled="transferBusy.includes(row.id)" @click="transferAction(row, 'resume')">{{ row.status === 'paused' ? '继续' : '重试' }}</button><button v-if="row.direction === 'upload' || row.status === 'paused'" :disabled="transferBusy.includes(row.id)" @click="transferAction(row, 'cancel')">取消</button></template><template v-else-if="row.status === 'done' && row.direction === 'download'"><button @click="transferAction(row, 'open')">打开文件</button><button @click="transferAction(row, 'location')">打开位置</button></template></div></article></div>
+        <div class="dv-transfer-list"><HubEmpty v-if="!visibleTransfers.length" title="暂无传输记录" /><article v-for="row in visibleTransfers" :key="row.id" class="dv-transfer-row"><span class="dv-file-badge dv-badge-blue"><FileText :size="20" /></span><div class="dv-transfer-body"><div class="dv-transfer-title"><strong>{{ row.fileName }}</strong><span :class="['dv-status', `dv-status-${row.status}`]">{{ statusLabel(row) }}</span></div><small>{{ row.direction === 'upload' ? '上传至 ' + (allFolders.find(folder => String(folder.folderId) === String(row.folderId))?.folderName || '我的文件') : row.savePath || '下载文件' }}</small><progress v-if="['pending', 'paused'].includes(row.status || '')" :class="{ paused: row.status === 'paused' }" :value="progress(row)" max="100" :aria-label="`${row.fileName}传输进度`" /><small v-if="row.status === 'pending' || row.status === 'paused'">{{ formatSize(row.received || 0) }} / {{ formatSize(row.fileSize) }} · {{ progress(row) }}%</small><small v-else-if="row.status === 'failed'" class="dv-failed">{{ row.error || '传输中断' }}</small><small v-else>{{ formatSize(row.fileSize) }}</small></div><div class="dv-transfer-actions"><template v-if="row.status === 'pending'"><button :disabled="transferBusy.includes(row.id)" @click="transferAction(row, 'pause')">暂停</button><button :disabled="transferBusy.includes(row.id)" @click="transferAction(row, 'cancel')">取消</button></template><template v-else-if="row.status === 'paused' || row.status === 'failed'"><button :disabled="transferBusy.includes(row.id) || isDownloadRetryPending(row.id)" @click="transferAction(row, 'resume')">{{ row.status === 'paused' ? '继续' : '重试' }}</button><button v-if="row.direction === 'upload' || row.status === 'paused'" :disabled="transferBusy.includes(row.id)" @click="transferAction(row, 'cancel')">取消</button></template><template v-else-if="row.status === 'done' && row.direction === 'download'"><button @click="transferAction(row, 'open')">打开文件</button><button @click="transferAction(row, 'location')">打开位置</button></template></div></article></div>
       </template>
     </main>
     <Teleport to="body"><div v-if="menu" class="dv-menu" role="menu" :style="{ left: `${menu.x}px`, top: `${menu.y}px` }" @click.stop><template v-if="section !== 'trash'"><button role="menuitem" @click="download(menu.file)"><Download :size="15" />下载</button><button role="menuitem" @click="favorite(menu.file)"><Star :size="15" />{{ favorites.includes(String(menu.file.attachmentRefId)) ? '取消收藏' : '收藏' }}</button><button role="menuitem" @click="moving = [menu.file]; targetFolder = currentFolderId || ''; closeMenu()"><Folder :size="15" />移动</button><button role="menuitem" @click="inspect(menu.file)"><Info :size="15" />详情</button><button role="menuitem" class="dv-danger" @click="deleting = [menu.file]; closeMenu()"><Trash2 :size="15" />删除</button></template><button v-else role="menuitem" @click="batchAction('restore', [menu.file]); closeMenu()"><RefreshCw :size="15" />恢复</button></div></Teleport>

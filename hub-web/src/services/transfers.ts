@@ -15,16 +15,57 @@ export interface TransferRecord extends UploadRecord {
   savePath?: string;
 }
 export const transferRecords = ref<TransferRecord[]>([]);
+export const DOWNLOAD_RETRY_TIMEOUT_MS = 15_000;
+export const downloadRetryPending = ref<Record<string, number>>({});
+const downloadRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const activeUploads = new Map<string, AbortController>();
 const uploadFiles = new Map<string, File>();
 const cancelling = new Set<string>();
 let account = '';
+function updateDownloadRetry(id: string, expiresAt: number | null) {
+  const next = { ...downloadRetryPending.value };
+  if (expiresAt === null) delete next[id]; else next[id] = expiresAt;
+  downloadRetryPending.value = next;
+}
+export function isDownloadRetryPending(id: string) {
+  return (downloadRetryPending.value[id] ?? 0) > Date.now();
+}
+function scheduleDownloadRetry(id: string, expiresAt: number) {
+  const previous = downloadRetryTimers.get(id);
+  if (previous) clearTimeout(previous);
+  const timer = setTimeout(() => {
+    if (downloadRetryPending.value[id] !== expiresAt) return;
+    cancelDownloadRetry(id);
+  }, Math.max(1, expiresAt - Date.now()));
+  downloadRetryTimers.set(id, timer);
+}
+export function beginDownloadRetry(id: string) {
+  if (isDownloadRetryPending(id)) return false;
+  const expiresAt = Date.now() + DOWNLOAD_RETRY_TIMEOUT_MS;
+  updateDownloadRetry(id, expiresAt);
+  scheduleDownloadRetry(id, expiresAt);
+  return true;
+}
+export function refreshDownloadRetry(id: string) {
+  if (!downloadRetryPending.value[id]) return;
+  const expiresAt = Date.now() + DOWNLOAD_RETRY_TIMEOUT_MS;
+  updateDownloadRetry(id, expiresAt);
+  scheduleDownloadRetry(id, expiresAt);
+}
+export function cancelDownloadRetry(id: string) {
+  const timer = downloadRetryTimers.get(id);
+  if (timer) clearTimeout(timer);
+  downloadRetryTimers.delete(id);
+  if (id in downloadRetryPending.value) updateDownloadRetry(id, null);
+}
 async function transferScope() {
   const context = await currentContext();
   const key = context ?? String(useSessionStore().user?.userId ?? '');
   if (account !== key) {
     for (const controller of activeUploads.values()) controller.abort();
     activeUploads.clear(); uploadFiles.clear(); transferRecords.value = []; account = key;
+    for (const timer of downloadRetryTimers.values()) clearTimeout(timer);
+    downloadRetryTimers.clear(); downloadRetryPending.value = {};
   }
   return context;
 }
@@ -35,6 +76,7 @@ export async function refreshTransfers() {
   if (context !== account || await currentContext() !== context) return;
   const local = transferRecords.value.filter(row => row.direction === 'upload');
   transferRecords.value = [...saved.map(row => local.find(item => item.id === row.id) ?? { ...row, direction: 'upload' as const, status: row.status === 'pending' ? 'paused' : row.status }), ...local.filter(row => activeUploads.has(row.id) && !saved.some(item => item.id === row.id)), ...downloads];
+  for (const row of downloads) if (row.status !== 'failed') cancelDownloadRetry(row.id);
 }
 async function runUpload(record: TransferRecord, file: File, stage: boolean) {
   const controller = new AbortController();

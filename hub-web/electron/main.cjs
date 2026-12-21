@@ -44,8 +44,10 @@ let transfers;
 let downloads;
 let downloadSession = 0;
 const pendingDownloads = new Map();
+const retryClaims = new Map();
 const PENDING_DOWNLOAD_TTL_MS = 10 * 60_000;
 const MAX_PENDING_DOWNLOADS = 200;
+const RETRY_START_TIMEOUT_MS = 15_000;
 let reminderTimer;
 let remindersOffline = false;
 const notifications = new Map();
@@ -78,18 +80,46 @@ function prunePendingDownloads(now = Date.now()) {
   if (entries.length <= MAX_PENDING_DOWNLOADS) return;
   entries.sort((a, b) => a.createdAt - b.createdAt);
   const drop = new Set(entries.slice(0, entries.length - MAX_PENDING_DOWNLOADS));
+  for (const entry of drop) releaseRetryClaim(entry.claim);
   for (const [url, queue] of pendingDownloads) {
     const kept = queue.filter(entry => !drop.has(entry));
     if (kept.length) pendingDownloads.set(url, kept); else pendingDownloads.delete(url);
   }
 }
 
-function queuePendingDownload(url, metadata) {
+function releaseRetryClaim(claim) {
+  if (!claim) return;
+  if (claim.timer) clearTimeout(claim.timer);
+  claim.timer = undefined;
+  if (retryClaims.get(claim.key) === claim) retryClaims.delete(claim.key);
+}
+
+function clearRetryClaims() {
+  for (const claim of retryClaims.values()) if (claim.timer) clearTimeout(claim.timer);
+  retryClaims.clear();
+}
+
+function acquireRetryClaim(scope, session, retryOf) {
+  const key = scope + '\n' + retryOf;
+  if (retryClaims.has(key)) throw new Error('下载正在启动，请稍后重试');
+  const claim = { key, scope, session, retryOf, pending: null, started: false, timer: undefined };
+  claim.timer = setTimeout(() => {
+    if (retryClaims.get(key) !== claim) return;
+    if (claim.pending) claim.pending.expired = true;
+    releaseRetryClaim(claim);
+  }, RETRY_START_TIMEOUT_MS);
+  claim.timer?.unref?.();
+  retryClaims.set(key, claim);
+  return claim;
+}
+
+function queuePendingDownload(url, metadata, claim = null) {
   prunePendingDownloads();
   const queue = pendingDownloads.get(url) || [];
-  const pending = { scope: activeAccount?.scope, session: downloadSession, metadata, createdAt: Date.now() };
+  const pending = { scope: activeAccount?.scope, session: downloadSession, metadata, createdAt: Date.now(), expired: false, claim };
   queue.push(pending);
   pendingDownloads.set(url, queue);
+  if (claim) { claim.pending = pending; claim.started = true; }
   return pending;
 }
 
@@ -107,6 +137,7 @@ function clearAccountResources() {
   remindersOffline = false;
   closeImageViewer();
   downloadSession += 1;
+  clearRetryClaims();
   downloads?.cancelAll();
   prunePendingDownloads();
   for (const notification of notifications.values()) notification.close();
@@ -515,7 +546,12 @@ app.whenReady().then(async () => {
   handle('transfers:read', (_event, context, id) => transfers.read(requireCache(context), id));
   handle('transfers:status', (_event, context, id, status) => transfers.status(requireCache(context), id, status));
   handle('transfers:discard', (_event, context, id) => transfers.discard(requireCache(context), id));
-  handle('downloads:list', (_event, context) => downloads.list(requireCache(context)));
+  handle('downloads:list', (_event, context) => {
+    const scope = requireCache(context);
+    const rows = downloads.list(scope);
+    const starting = new Set([...retryClaims.values()].filter(claim => claim.scope === scope && claim.session === downloadSession && claim.started).map(claim => claim.retryOf));
+    return starting.size ? rows.map(row => starting.has(row.id) ? { ...row, status: 'starting' } : row) : rows;
+  });
   handle('downloads:control', (_event, context, id, action) => downloads.control(requireCache(context), id, action));
   handle('downloads:discard', (_event, context, id) => downloads.discard(requireCache(context), id));
   handle('downloads:open', async (_event, context, id, location) => {
@@ -620,7 +656,10 @@ app.whenReady().then(async () => {
       const queue = pendingDownloads.get(url);
       const pending = queue?.shift();
       if (!queue?.length) pendingDownloads.delete(url);
-      if (pending && (pending.session !== downloadSession || pending.scope !== activeAccount?.scope)) { item.cancel(); return; }
+      if (pending) {
+        releaseRetryClaim(pending.claim);
+        if (pending.expired || pending.session !== downloadSession || pending.scope !== activeAccount?.scope) { item.cancel(); return; }
+      }
       const target = downloadPath(preferences.get().downloadDirectory, item.getFilename(), downloadPaths);
       const owner = {};
       downloadPaths.set(target, owner);
@@ -710,14 +749,23 @@ app.whenReady().then(async () => {
     const scope = activeAccount?.scope;
     const session = downloadSession;
     if (!scope) throw new Error('本地账号已切换，请重新加载');
+    let claim;
     if (parsed.retryOf) {
-      await downloads.prepareRetry(scope, parsed.retryOf);
-      if (activeAccount?.scope !== scope || downloadSession !== session) throw new Error('本地账号已切换，请重新加载');
+      claim = acquireRetryClaim(scope, session, parsed.retryOf);
+      try {
+        await downloads.prepareRetry(scope, parsed.retryOf);
+        if (activeAccount?.scope !== scope || downloadSession !== session) throw new Error('本地账号已切换，请重新加载');
+        if (retryClaims.get(claim.key) !== claim) throw new Error('下载启动已超时，请重试');
+      } catch (error) {
+        releaseRetryClaim(claim);
+        throw error;
+      }
     }
-    const pending = queuePendingDownload(url.href, parsed);
+    const pending = queuePendingDownload(url.href, parsed, claim);
     try { event.sender.downloadURL(url.href, { headers: { 'X-Workforce-Client': 'desktop' } }); }
     catch (error) {
       removePendingDownload(url.href, pending);
+      releaseRetryClaim(claim);
       throw error;
     }
   });
@@ -759,6 +807,7 @@ app.on('before-quit', () => {
 app.on('will-quit', () => {
   clearInterval(reminderTimer);
   clearOfflineExpiry();
+  clearRetryClaims();
   powerMonitor.removeListener('resume', expireOfflineBinding);
   appServer?.close(); localStore?.close(); store?.close();
 });

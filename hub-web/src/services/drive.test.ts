@@ -12,7 +12,7 @@ vi.mock('@/api', async original => ({
   },
 }));
 vi.mock('@/stores/session', () => ({ useSessionStore: () => ({ user: { userId: '9007199254740993' } }) }));
-vi.mock('@/services/transfers', () => ({ transferRecords: { value: [] }, refreshTransfers: vi.fn(async () => undefined), startDriveUpload: vi.fn(), controlTransfer: vi.fn(), clearCompletedTransfers: vi.fn() }));
+vi.mock('@/services/transfers', () => ({ transferRecords: { value: [] }, refreshTransfers: vi.fn(async () => undefined), startDriveUpload: vi.fn(), controlTransfer: vi.fn(), clearCompletedTransfers: vi.fn(), beginDownloadRetry: vi.fn(() => true), refreshDownloadRetry: vi.fn(), cancelDownloadRetry: vi.fn(), isDownloadRetryPending: vi.fn(() => false) }));
 vi.mock('@/composables/useToast', () => ({ useToast: () => ({ message: '', show: vi.fn() }) }));
 const folder = '9007199254740993';
 const file = (id = '9007199254740995', name = '文件.pdf') => ({ attachmentRefId: id, displayName: name, fileSize: 128 });

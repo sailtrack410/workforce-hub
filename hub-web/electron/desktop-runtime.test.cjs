@@ -209,6 +209,26 @@ test('原生目录选择写入配置，实际下载事件使用该目录，后�
   } finally { r.cleanup(); }
 });
 
+test('Review02 旧重试 IPC 已返回、will-download 未到时，再次点击不得重复派发下载', async () => {
+  const r = await runtime();
+  try {
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const url = '/api/employee/files/download/DL211';
+    const item = downloadItem(url, 'one.txt');
+    await r.invoke('desktop:download', url, { attachmentRefId: '802' });
+    r.session.emit('will-download', {}, item);
+    item.emit('updated', {}, 'interrupted');
+    const [failed] = r.invoke('downloads:list', ctx);
+    const metadata = { attachmentRefId: '802', retryOf: failed.id };
+    const before = r.downloads.length;
+    await r.invoke('desktop:download', '/api/employee/files/download/DL212', metadata);
+    assert.equal(r.downloads.length, before + 1);
+    await Promise.allSettled([r.invoke('desktop:download', '/api/employee/files/download/DL213', metadata)]);
+    assert.equal(r.downloads.length - before, 1, '同一条失败记录只允许一笔在途重试');
+  } finally { r.cleanup(); }
+});
+
 test('下载中断后延迟重试先结束旧任务并复用原文件名，旧回调不改变新任务路径', async () => {
   const r = await runtime({ fakeTimers: true });
   try {
@@ -696,5 +716,46 @@ test('直接切换账号和同账号重登后丢弃迟到下载，新账号同�
     assert.equal(legacy.target, path.join(r.dir, 'legacy.txt'));
     legacy.emit('done', {}, 'completed');
     assert.equal(r.invoke('downloads:list', reloginCtx).length, 2);
+  } finally { r.cleanup(); }
+});
+
+test('等待下载响应超时后释放重试占用并丢弃迟到事件，期间标记启动中且不阻塞其他下载', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const context = await r.invoke('cache:context');
+    const firstUrl = '/api/employee/files/download/DL311';
+    const first = downloadItem(firstUrl, 'slow.txt');
+    await r.invoke('desktop:download', firstUrl, { attachmentRefId: '811' });
+    r.session.emit('will-download', {}, first);
+    first.emit('updated', {}, 'interrupted');
+    const failed = r.invoke('downloads:list', context)[0];
+    assert.equal(failed.status, 'failed');
+    const retryUrl = '/api/employee/files/download/DL312';
+    await r.invoke('desktop:download', retryUrl, { attachmentRefId: '811', retryOf: failed.id });
+    assert.equal(first.cancelled, true);
+    assert.deepEqual(r.invoke('downloads:list', context).map(row => [row.id, row.status]), [[failed.id, 'starting']]);
+    const otherUrl = '/api/employee/files/download/DL313';
+    await r.invoke('desktop:download', otherUrl, { attachmentRefId: '812' });
+    const other = downloadItem(otherUrl, 'other.txt');
+    r.session.emit('will-download', {}, other);
+    assert.equal(other.target, path.join(r.dir, 'other.txt'));
+    other.emit('done', {}, 'completed');
+    r.advanceBy(15_000, true);
+    const timeoutRows = r.invoke('downloads:list', context);
+    assert.deepEqual(timeoutRows.map(row => [row.fileName, row.status]).sort(), [['other.txt', 'done'], ['slow.txt', 'failed']]);
+    const late = downloadItem(retryUrl, 'slow.txt');
+    r.session.emit('will-download', {}, late);
+    assert.deepEqual({ cancelled: late.cancelled, target: late.target }, { cancelled: true, target: undefined });
+    assert.deepEqual(r.invoke('downloads:list', context).map(row => [row.fileName, row.status]).sort(), [['other.txt', 'done'], ['slow.txt', 'failed']]);
+    const manualUrl = '/api/employee/files/download/DL314';
+    await r.invoke('desktop:download', manualUrl, { attachmentRefId: '811', retryOf: failed.id });
+    const manual = downloadItem(manualUrl, 'slow.txt');
+    r.session.emit('will-download', {}, manual);
+    assert.equal(manual.target, path.join(r.dir, 'slow.txt'));
+    manual.emit('done', {}, 'completed');
+    const final = r.invoke('downloads:list', context).find(row => row.id === failed.id);
+    assert.deepEqual([final.status, final.savePath], ['done', path.join(r.dir, 'slow.txt')]);
   } finally { r.cleanup(); }
 });
