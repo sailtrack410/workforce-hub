@@ -588,7 +588,11 @@ app.whenReady().then(async () => {
       item.setSavePath(target);
       if (activeAccount) downloads.attach(activeAccount.scope, item, pending?.metadata);
     }
-    catch { item.cancel(); dialog.showErrorBox('下载失败', '下载目录不可写，请在设置中更改目录'); }
+    catch (error) {
+      item.cancel();
+      const message = error && /下载任务|下载已|传输可以重试/.test(error.message || '') ? error.message : '下载目录不可写，请在设置中更改目录';
+      dialog.showErrorBox('下载失败', message);
+    }
   });
   handle('settings:get', () => settingsResponse());
   handle('settings:update', (_event, patch) => {
@@ -669,12 +673,23 @@ app.whenReady().then(async () => {
       await downloads.prepareRetry(scope, parsed.retryOf);
       if (activeAccount?.scope !== scope) throw new Error('本地账号已切换，请重新加载');
     }
+    let pending;
     if (activeAccount) {
       const queue = pendingDownloads.get(url.href) || [];
-      queue.push({ scope: activeAccount.scope, metadata: parsed });
+      pending = { scope: activeAccount.scope, metadata: parsed };
+      queue.push(pending);
       pendingDownloads.set(url.href, queue);
     }
-    event.sender.downloadURL(url.href, { headers: { 'X-Workforce-Client': 'desktop' } });
+    try { event.sender.downloadURL(url.href, { headers: { 'X-Workforce-Client': 'desktop' } }); }
+    catch (error) {
+      const queue = pendingDownloads.get(url.href);
+      if (queue) {
+        const index = queue.indexOf(pending);
+        if (index >= 0) queue.splice(index, 1);
+        if (!queue.length) pendingDownloads.delete(url.href);
+      }
+      throw error;
+    }
   });
   store = new MessageStore(path.join(app.getPath('userData'), 'messages.sqlite'));
   handle('messages:list', (_event, userId, conversationId, options, context) =>

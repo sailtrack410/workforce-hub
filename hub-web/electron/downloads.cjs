@@ -19,8 +19,22 @@ function waitForDone(entry, timeoutMs) {
 class Downloads {
   constructor(store) { this.store = store; this.active = new Map(); }
   attach(scope, item, metadata = {}) {
-    const id = randomUUID();
-    const record = { id, direction: 'download', fileName: item.getFilename(), fileSize: item.getTotalBytes(), received: 0, status: 'pending', createdAt: Date.now(), attachmentRefId: metadata.attachmentRefId, savePath: item.getSavePath() };
+    let id = randomUUID();
+    let record = { id, direction: 'download', fileName: item.getFilename(), fileSize: item.getTotalBytes(), received: 0, status: 'pending', createdAt: Date.now(), attachmentRefId: metadata.attachmentRefId, savePath: item.getSavePath(), retryCount: 0 };
+    if (metadata.retryOf) {
+      const existing = this.store.list(scope).find(row => row.id === metadata.retryOf && row.direction === 'download');
+      if (!existing) throw new Error('下载任务不存在，请重新下载');
+      if (this.active.has(existing.id)) throw new Error('旧下载任务仍在运行，请稍后重试');
+      if (existing.status === 'done') throw new Error('该下载已完成');
+      if (existing.status === 'cancelled') throw new Error('下载任务不可用，请重新下载');
+      id = existing.id;
+      record = {
+        ...existing, id, direction: 'download', fileName: item.getFilename(), fileSize: item.getTotalBytes(), received: 0, status: 'pending',
+        createdAt: existing.createdAt ?? Date.now(), attachmentRefId: metadata.attachmentRefId ?? existing.attachmentRefId, savePath: item.getSavePath(),
+        retryCount: (Number.isInteger(existing.retryCount) ? existing.retryCount : 0) + 1,
+      };
+      delete record.error;
+    }
     const entry = { scope, item, record, savedAt: 0, ended: false, retired: false };
     entry.done = new Promise(resolve => { entry.resolveDone = resolve; });
     this.active.set(id, entry);
@@ -38,6 +52,7 @@ class Downloads {
       const finalStatus = state === 'completed' ? 'done' : state === 'cancelled' ? 'cancelled' : 'failed';
       if (!entry.retired || finalStatus === 'done') {
         record.received = item.getReceivedBytes();
+        record.savePath = item.getSavePath?.() ?? record.savePath;
         record.status = finalStatus;
         save();
       }

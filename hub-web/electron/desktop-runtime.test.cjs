@@ -231,6 +231,48 @@ test('已有同名文件、并行同名下载、暂停和取消均安全避让�
   } finally { r.cleanup(); }
 });
 
+test('下载重试沿用同一任务记录，启动失败保留失败项，成功后记录实际路径且不跨账号写回', async () => {
+  const r = await runtime();
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account'); const context = await r.invoke('cache:context');
+    const first = downloadItem('/api/employee/files/download/DL1', 'drive-retry.txt');
+    await r.invoke('desktop:download', '/api/employee/files/download/DL1', { attachmentRefId: '9007199254740993' });
+    r.session.emit('will-download', {}, first); first.emit('updated', {}, 'interrupted');
+    const failed = r.invoke('downloads:list', context)[0];
+    assert.equal(failed.status, 'failed');
+    const before = r.downloads.length;
+    await assert.rejects(r.invoke('desktop:download', '/api/employee/files/download/DLX', { attachmentRefId: '9007199254740993', retryOf: 'missing-task' }), /下载任务/);
+    assert.equal(r.downloads.length, before);
+    const originalDownloadUrl = r.win.webContents.downloadURL;
+    r.win.webContents.downloadURL = () => { throw new Error('IPC 启动失败'); };
+    await assert.rejects(r.invoke('desktop:download', '/api/employee/files/download/DL-ERR', { attachmentRefId: '9007199254740993', retryOf: failed.id }), /IPC 启动失败/);
+    r.win.webContents.downloadURL = originalDownloadUrl;
+    assert.deepEqual(r.invoke('downloads:list', context).map(row => [row.id, row.status]), [[failed.id, 'failed']]);
+    const second = downloadItem('/api/employee/files/download/DL2', 'drive-retry.txt');
+    await r.invoke('desktop:download', '/api/employee/files/download/DL2', { attachmentRefId: '9007199254740993', retryOf: failed.id });
+    r.session.emit('will-download', {}, second);
+    assert.equal(second.target, path.join(r.dir, 'drive-retry.txt'));
+    second.emit('updated', {}, 'interrupted');
+    assert.deepEqual(r.invoke('downloads:list', context).map(row => [row.id, row.status, row.retryCount]), [[failed.id, 'failed', 1]]);
+    fs.writeFileSync(path.join(r.dir, 'drive-retry.txt'), 'existing');
+    const third = downloadItem('/api/employee/files/download/DL3', 'drive-retry.txt');
+    await r.invoke('desktop:download', '/api/employee/files/download/DL3', { attachmentRefId: '9007199254740993', retryOf: failed.id });
+    r.session.emit('will-download', {}, third);
+    assert.equal(third.target, path.join(r.dir, 'drive-retry (1).txt'));
+    assert.equal(fs.readFileSync(path.join(r.dir, 'drive-retry.txt'), 'utf8'), 'existing');
+    third.emit('done', {}, 'completed');
+    assert.deepEqual(r.invoke('downloads:list', context).map(row => [row.id, row.status, row.savePath, row.retryCount]), [[failed.id, 'done', third.target, 2]]);
+    r.setUser({ userId: '1002', displayName: 'Fixture B' });
+    await r.invoke('cache:bind-account'); const other = await r.invoke('cache:context');
+    await assert.rejects(r.invoke('desktop:download', '/api/employee/files/download/DL4', { attachmentRefId: '9007199254740993', retryOf: failed.id }), /下载任务/);
+    assert.deepEqual(r.invoke('downloads:list', other), []);
+    r.setUser({ userId: '1001', loginName: 'fixture-a', displayName: 'Fixture A' });
+    await r.invoke('cache:bind-account'); const again = await r.invoke('cache:context');
+    assert.deepEqual(r.invoke('downloads:list', again).map(row => [row.id, row.status]), [[failed.id, 'done']]);
+  } finally { r.cleanup(); }
+});
+
 test('内联头像回退原图只写原图缓存，真正的缩略图和其他媒体仍使用各自的键', async () => {
   const r = await runtime();
   try {
