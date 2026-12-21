@@ -140,11 +140,14 @@ public class FileDownloadService {
             attachment.bucketName(),
             attachment.objectKey(),
             attachment.mimeType(),
-            ticket.imageVariant());
+            ticket.imageVariant(), inlineAvatar);
         downloadTicketExecutionService.claimActiveTicket(ticket.id());
         auditLogWriter.write("USER", userId, "FILE_DOWNLOAD_EXECUTED", "DOWNLOAD_TICKET", ticket.id(), "SUCCESS",
             "{\"attachmentRefId\":%s}".formatted(attachment.attachmentRefId()));
-        return new DownloadFileResult(object.resource().resource(), attachment.displayName(), object.mimeType(), object.size());
+        boolean avatarOriginal = inlineAvatar && ImageVariantService.VARIANT_THUMB.equals(ticket.imageVariant())
+            && object.originalFallback();
+        return new DownloadFileResult(object.resource().resource(), attachment.displayName(), object.mimeType(),
+            object.size(), avatarOriginal);
     }
 
     @Transactional(rollbackFor = Exception.class)

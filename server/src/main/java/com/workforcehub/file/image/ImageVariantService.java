@@ -49,6 +49,8 @@ public class ImageVariantService {
     private static final String PREVIEW_SUFFIX = ".preview.";
     private static final String MIME_JPEG = "image/jpeg";
     private static final String MIME_PNG = "image/png";
+    private static final Set<String> AVATAR_TYPES = Set.of(MIME_JPEG, MIME_PNG, "image/webp");
+    private static final long MAX_AVATAR_BYTES = 5L * 1024 * 1024;
 
     private final FileObjectRepository fileObjectRepository;
     private final AttachmentRefRepository attachmentRefRepository;
@@ -94,7 +96,11 @@ public class ImageVariantService {
     }
 
     /** 下载要下发的对象：可能是原图、缩略图或预览图 */
-    public record DownloadObject(StorageObjectResource resource, String mimeType, long size) {}
+    public record DownloadObject(StorageObjectResource resource, String mimeType, long size, boolean originalFallback) {
+        public DownloadObject(StorageObjectResource resource, String mimeType, long size) {
+            this(resource, mimeType, size, false);
+        }
+    }
 
     /**
      * 按票据上的图片档位解析下载对象。
@@ -107,6 +113,11 @@ public class ImageVariantService {
                                           String objectKey,
                                           String mimeType,
                                           String imageVariant) {
+        return loadForDownload(attachmentRefId, storageProvider, bucketName, objectKey, mimeType, imageVariant, false);
+    }
+
+    public DownloadObject loadForDownload(Long attachmentRefId, String storageProvider, String bucketName,
+                                          String objectKey, String mimeType, String imageVariant, boolean inlineAvatar) {
         StorageProvider provider = storageProviderRegistry.require(storageProvider);
         boolean image = mimeType != null && mimeType.trim().toLowerCase(Locale.ROOT).startsWith("image/");
         if (imageVariant == null || !image) {
@@ -141,6 +152,12 @@ public class ImageVariantService {
         Long originalSize = row == null ? attachment.fileSize() : row.fileSize();
         long fallbackLimit = VARIANT_THUMB.equals(imageVariant) ? properties.getSkipBelowBytes()
             : ("image/gif".equalsIgnoreCase(mimeType) ? properties.getAnimatedMaxBytes() : properties.getPreviewMinBytes());
+        // 仅已授权且确认跳过派生的内联头像放宽到上传上限；等待生成或读取失败不扩大回退。
+        if (inlineAvatar && thumb && "USER_AVATAR".equals(attachment.ownerType())
+            && row != null && STATUS_SKIPPED.equals(row.imageVariantStatus()) && !StringUtils.hasText(variantKey)
+            && AVATAR_TYPES.contains(mimeType.toLowerCase(Locale.ROOT))) {
+            fallbackLimit = MAX_AVATAR_BYTES;
+        }
         if (originalSize != null && originalSize > 0 && originalSize <= fallbackLimit) {
             DownloadObject fallback = loadBoundedFallback(provider, bucketName, objectKey, mimeType, fallbackLimit);
             if (fallback != null) return fallback;
@@ -159,7 +176,7 @@ public class ImageVariantService {
             // 对象存储的长度与读取期间的实际内容也可能不同；最多多读一个字节确认。
             byte[] bytes = stream.readNBytes(length.intValue() + 1);
             if (bytes.length != length) return null;
-            return new DownloadObject(new StorageObjectResource(new ByteArrayResource(bytes), length), mimeType, length);
+            return new DownloadObject(new StorageObjectResource(new ByteArrayResource(bytes), length), mimeType, length, true);
         } catch (IOException e) {
             return null;
         }

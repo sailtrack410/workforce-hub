@@ -206,6 +206,28 @@ class ModuleFileImageVariantIntegrationTest extends LocalIntegrationTestSupport 
     }
 
     @Test
+    @DisplayName("头像确认跳过派生后，内联缩略图票一次返回原图，普通下载仍有大小限制")
+    void skippedAvatarOnlyUsesOneInlineTicket() throws Exception {
+        // 模拟当前解码器无法识别的历史头像，大小超过普通缩略图的回退上限。
+        byte[] source = new byte[64 * 1024];
+        new Random(1729).nextBytes(source);
+        long fileId = uploadFile(source, "历史头像.webp", "image/webp", "USER_AVATAR");
+        assertEquals("SKIPPED", awaitVariantStatus(fileId));
+        long ref = attachmentRefIdOf(fileId);
+        Cookie session = loginEmployee();
+        String url = createDownloadTicket(session, ref, "INLINE", "THUMB");
+        var response = mockMvc.perform(get(url).cookie(session)).andExpect(status().isOk())
+            .andReturn().getResponse();
+        assertEquals("ORIGINAL", response.getHeader("X-Workforce-Avatar-Variant"));
+        assertEquals("image/webp", response.getContentType());
+        assertArrayEquals(source, response.getContentAsByteArray());
+        mockMvc.perform(get(url).cookie(session)).andExpect(status().isConflict());
+
+        String regular = createDownloadTicket(session, ref, "SINGLE", "THUMB");
+        mockMvc.perform(get(regular).cookie(session)).andExpect(status().isNotFound());
+    }
+
+    @Test
     @DisplayName("非图片文件请求图片档位时回退原图")
     void nonImageWithVariantFallsBackToOriginal() throws Exception {
         byte[] content = "plain text".getBytes(StandardCharsets.UTF_8);
@@ -266,6 +288,10 @@ class ModuleFileImageVariantIntegrationTest extends LocalIntegrationTestSupport 
 
     /** 走完整的员工端流程：申请票据 → 写入本地存储 → 确认上传，返回文件对象 ID */
     private long uploadFile(byte[] content, String fileName, String mimeType) throws Exception {
+        return uploadFile(content, fileName, mimeType, "PERSONAL_FILE");
+    }
+
+    private long uploadFile(byte[] content, String fileName, String mimeType, String ownerType) throws Exception {
         Cookie session = loginEmployee();
         seedDefaultQuotaPolicy();
         String sha256 = sha256(content);
@@ -274,7 +300,7 @@ class ModuleFileImageVariantIntegrationTest extends LocalIntegrationTestSupport 
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
                     {
-                      "ownerType": "PERSONAL_FILE",
+                      "ownerType": "%s",
                       "ownerId": null,
                       "fileName": "%s",
                       "mimeType": "%s",
@@ -282,7 +308,7 @@ class ModuleFileImageVariantIntegrationTest extends LocalIntegrationTestSupport 
                       "contentSha256": "%s",
                       "clientRequestId": "image-variant-%s"
                     }
-                    """.formatted(fileName, mimeType, content.length, sha256, System.nanoTime())))
+                    """.formatted(ownerType, fileName, mimeType, content.length, sha256, System.nanoTime())))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.code").value(0))
             .andReturn();
@@ -301,10 +327,10 @@ class ModuleFileImageVariantIntegrationTest extends LocalIntegrationTestSupport 
                       "objectKey": "%s",
                       "contentSha256": "%s",
                       "fileSize": %s,
-                      "ownerType": "PERSONAL_FILE",
+                      "ownerType": "%s",
                       "displayName": "%s"
                     }
-                    """.formatted(ticket.path("uploadTicketId").asText(), objectKey, sha256, content.length, fileName)))
+                    """.formatted(ticket.path("uploadTicketId").asText(), objectKey, sha256, content.length, ownerType, fileName)))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.code").value(0))
             .andReturn();

@@ -18,7 +18,11 @@ import java.nio.charset.StandardCharsets;
 public class FileDownloadResponseFactory {
 
     public ResponseEntity<Resource> attachment(DownloadFileResult result) {
-        return ResponseEntity.ok()
+        var response = ResponseEntity.ok();
+        if (result.avatarOriginal()) {
+            response.header("X-Workforce-Avatar-Variant", "ORIGINAL");
+        }
+        return response
             .contentType(resolveMediaType(result.mimeType()))
             .contentLength(result.fileSize())
             .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
