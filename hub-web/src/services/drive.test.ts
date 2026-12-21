@@ -89,7 +89,7 @@ it('桌面批量下载逐个申请 SINGLE 票据，失败重试重新取票并�
   expect(request.mock.calls.map(([url, init]) => [url, JSON.parse(init!.body as string)])).toEqual(
     ids.map(id => [`/api/employee/files/${id}/download-tickets`, { downloadType: 'SINGLE' }]));
   expect(download.mock.calls).toEqual(ids.map((attachmentRefId, i) => [
-    `/api/employee/files/download/DL${i + 1}`, { attachmentRefId },
+    `/api/employee/files/download/DL${i + 1}`, i === 2 ? { attachmentRefId, retryOf: 'failed' } : { attachmentRefId },
   ]));
 });
 it('批量移动保留失败项，目标目录原样传递大整数 ID', async () => {

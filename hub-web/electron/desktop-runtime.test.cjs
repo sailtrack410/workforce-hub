@@ -85,6 +85,25 @@ async function runtime({ fakeTimers = false } = {}) {
     cleanup: () => { app.emit('before-quit'); app.emit('will-quit'); fs.rmSync(dir, { recursive: true, force: true }); } };
 }
 
+function downloadItem(url, filename, options = {}) {
+  const item = new EventEmitter(); item.bytes = 0; item.paused = false; item.cancelled = false;
+  Object.assign(item, {
+    getFilename: () => filename,
+    getURLChain: () => [new URL(url, 'http://127.0.0.1:5174').href],
+    getURL: () => new URL(url, 'http://127.0.0.1:5174').href,
+    setSavePath: value => { item.target = value; },
+    getSavePath: () => item.target,
+    getTotalBytes: () => options.totalBytes ?? 100,
+    getReceivedBytes: () => item.bytes,
+    isPaused: () => item.paused,
+    canResume: () => options.canResume ?? true,
+    pause: () => { item.paused = true; },
+    resume: () => { item.paused = false; },
+    cancel: () => { item.cancelled = true; if (options.onCancel) options.onCancel(item); else item.emit('done', {}, 'cancelled'); },
+  });
+  return item;
+}
+
 test('主进程通知执行预览隐私、声音、免打扰、关闭与去重策略，点击可导航', async () => {
   const r = await runtime();
   try {
@@ -141,7 +160,7 @@ test('原生目录选择写入配置，实际下载事件使用该目录，后�
     await r.invoke('cache:bind-account'); const context = await r.invoke('cache:context');
     r.invoke('desktop:download', '/api/employee/files/download/fixture');
     assert.equal(r.downloads[0], 'http://127.0.0.1:5174/api/employee/files/download/fixture');
-    assert.throws(() => r.invoke('desktop:download', 'file:///etc/passwd'), /下载地址/);
+    await assert.rejects(r.invoke('desktop:download', 'file:///etc/passwd'), /下载地址/);
     assert.throws(() => r.invoke('settings:update', { windowState: {} }), /不可修改/);
     assert.throws(() => r.invoke('settings:update', { launchAtLogin: true }), /安装版/);
     const first = new EventEmitter(); Object.assign(first, { getFilename: () => 'report.txt', setSavePath: (value) => { first.target = value; } });
@@ -160,6 +179,57 @@ test('原生目录选择写入配置，实际下载事件使用该目录，后�
   } finally { r.cleanup(); }
 });
 
+test('下载中断后延迟重试先结束旧任务并复用原文件名，旧回调不改变新任务路径', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account'); const context = await r.invoke('cache:context');
+    const first = downloadItem('/api/employee/files/download/DL1', 'drive-retry.txt');
+    await r.invoke('desktop:download', '/api/employee/files/download/DL1', { attachmentRefId: '9007199254740993' });
+    r.session.emit('will-download', {}, first);
+    first.emit('updated', {}, 'interrupted');
+    const failed = r.invoke('downloads:list', context)[0];
+    assert.equal(failed.status, 'failed');
+    r.advanceBy(6500);
+    const second = downloadItem('/api/employee/files/download/DL2', 'drive-retry.txt');
+    await r.invoke('desktop:download', '/api/employee/files/download/DL2', { attachmentRefId: '9007199254740993', retryOf: failed.id });
+    r.session.emit('will-download', {}, second);
+    assert.deepEqual({ cancelled: first.cancelled, target: second.target }, { cancelled: true, target: path.join(r.dir, 'drive-retry.txt') });
+    const active = r.invoke('downloads:list', context).find(row => row.savePath === second.target);
+    assert.equal(active.status, 'pending');
+    first.emit('updated', {}, 'progressing');
+    assert.equal(r.invoke('downloads:list', context).find(row => row.id === active.id).status, 'pending');
+    second.emit('updated', {}, 'progressing'); second.emit('done', {}, 'completed');
+    assert.equal(r.invoke('downloads:list', context).find(row => row.id === active.id).status, 'done');
+  } finally { r.cleanup(); }
+});
+
+test('已有同名文件、并行同名下载、暂停和取消均安全避让且不改写原文件', async () => {
+  const r = await runtime();
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account'); const context = await r.invoke('cache:context');
+    const original = path.join(r.dir, 'report.txt'); fs.writeFileSync(original, 'keep');
+    const first = downloadItem('/api/employee/files/download/DL1', 'report.txt');
+    await r.invoke('desktop:download', '/api/employee/files/download/DL1'); r.session.emit('will-download', {}, first);
+    assert.equal(first.target, path.join(r.dir, 'report (1).txt'));
+    assert.equal(fs.readFileSync(original, 'utf8'), 'keep');
+    r.invoke('downloads:control', context, r.invoke('downloads:list', context).find(row => row.savePath === first.target).id, 'pause');
+    const second = downloadItem('/api/employee/files/download/DL2', 'report.txt');
+    await r.invoke('desktop:download', '/api/employee/files/download/DL2'); r.session.emit('will-download', {}, second);
+    assert.equal(second.target, path.join(r.dir, 'report (2).txt'));
+    first.emit('done', {}, 'completed'); second.emit('done', {}, 'completed');
+    assert.equal(fs.readFileSync(original, 'utf8'), 'keep');
+    const cancelled = downloadItem('/api/employee/files/download/DL3', 'partial.txt');
+    await r.invoke('desktop:download', '/api/employee/files/download/DL3'); r.session.emit('will-download', {}, cancelled);
+    const cancelledId = r.invoke('downloads:list', context).find(row => row.savePath === cancelled.target).id;
+    r.invoke('downloads:control', context, cancelledId, 'cancel');
+    const afterCancel = downloadItem('/api/employee/files/download/DL4', 'partial.txt');
+    await r.invoke('desktop:download', '/api/employee/files/download/DL4'); r.session.emit('will-download', {}, afterCancel);
+    assert.equal(afterCancel.target, path.join(r.dir, 'partial.txt'));
+    afterCancel.emit('done', {}, 'cancelled');
+  } finally { r.cleanup(); }
+});
 
 test('内联头像回退原图只写原图缓存，真正的缩略图和其他媒体仍使用各自的键', async () => {
   const r = await runtime();

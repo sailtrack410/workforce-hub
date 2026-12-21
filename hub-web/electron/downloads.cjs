@@ -1,26 +1,72 @@
 const { randomUUID } = require('node:crypto');
+const RETRY_CANCEL_TIMEOUT_MS = 2000;
+
+function waitForDone(entry, timeoutMs) {
+  if (entry.ended) return Promise.resolve(true);
+  return new Promise(resolve => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true; resolve(false);
+    }, timeoutMs);
+    entry.done.then(() => {
+      if (settled) return;
+      settled = true; clearTimeout(timer); resolve(true);
+    });
+  });
+}
 
 class Downloads {
   constructor(store) { this.store = store; this.active = new Map(); }
   attach(scope, item, metadata = {}) {
     const id = randomUUID();
     const record = { id, direction: 'download', fileName: item.getFilename(), fileSize: item.getTotalBytes(), received: 0, status: 'pending', createdAt: Date.now(), attachmentRefId: metadata.attachmentRefId, savePath: item.getSavePath() };
-    const entry = { scope, item, record, savedAt: 0 };
+    const entry = { scope, item, record, savedAt: 0, ended: false, retired: false };
+    entry.done = new Promise(resolve => { entry.resolveDone = resolve; });
     this.active.set(id, entry);
     const save = () => { this.store.save(scope, id, record); entry.savedAt = Date.now(); };
     save();
     item.on('updated', (_event, state) => {
+      if (this.active.get(id) !== entry || entry.retired) return;
       record.received = item.getReceivedBytes(); record.fileSize = item.getTotalBytes();
       record.status = state === 'interrupted' ? 'failed' : item.isPaused() ? 'paused' : 'pending';
       if (Date.now() - entry.savedAt > 1000) save();
     });
     item.once('done', (_event, state) => {
-      record.received = item.getReceivedBytes();
-      record.status = state === 'completed' ? 'done' : state === 'cancelled' ? 'cancelled' : 'failed';
-      save(); this.active.delete(id);
+      entry.ended = true; entry.resolveDone();
+      if (this.active.get(id) !== entry) return;
+      const finalStatus = state === 'completed' ? 'done' : state === 'cancelled' ? 'cancelled' : 'failed';
+      if (!entry.retired || finalStatus === 'done') {
+        record.received = item.getReceivedBytes();
+        record.status = finalStatus;
+        save();
+      }
+      this.active.delete(id);
       for (const old of this.store.list(scope).filter(row => row.direction === 'download' && row.status === 'done').slice(100)) this.store.discard(scope, old.id);
     });
     return id;
+  }
+  async prepareRetry(scope, id, { timeoutMs = RETRY_CANCEL_TIMEOUT_MS } = {}) {
+    const entry = this.active.get(id);
+    if (entry) {
+      if (entry.scope !== scope) throw new Error('下载任务不可用，请重新下载');
+      if (entry.record.status !== 'failed') throw new Error('仅下载失败的传输可以重试');
+      entry.retired = true;
+      entry.record.status = 'failed';
+      this.store.save(scope, id, entry.record);
+      if (!entry.ended) {
+        entry.item.cancel();
+        if (!(await waitForDone(entry, timeoutMs))) throw new Error('旧下载任务未结束，请稍后重试');
+      }
+      if (this.active.get(id) === entry) this.active.delete(id);
+      if (entry.record.status === 'done') throw new Error('该下载已完成');
+      this.store.save(scope, id, { ...entry.record, status: 'failed' });
+      return;
+    }
+    const row = this.list(scope).find(row => row.id === id && row.direction === 'download');
+    if (!row) throw new Error('下载任务不存在，请重新下载');
+    if (row.status === 'done') throw new Error('该下载已完成');
+    if (row.status !== 'failed') throw new Error('下载任务不可用，请重新下载');
   }
   list(scope) {
     return this.store.list(scope).filter(row => row.direction === 'download').map(row => {

@@ -8,9 +8,9 @@ function fixture(run) {
   try { const store = new Transfers(dir); run(new Downloads(store), store); }
   finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
-function item() {
+function item(name = '资料.pdf', savePath = '/downloads/资料.pdf') {
   const value = new EventEmitter(); value.paused = false; value.bytes = 25;
-  Object.assign(value, { getFilename: () => '资料.pdf', getTotalBytes: () => 100, getReceivedBytes: () => value.bytes, getSavePath: () => '/downloads/资料.pdf', isPaused: () => value.paused, canResume: () => true, pause: () => { value.paused = true; }, resume: () => { value.paused = false; }, cancel: () => value.emit('done', {}, 'cancelled') });
+  Object.assign(value, { getFilename: () => name, getTotalBytes: () => 100, getReceivedBytes: () => value.bytes, getSavePath: () => savePath, isPaused: () => value.paused, canResume: () => true, pause: () => { value.paused = true; }, resume: () => { value.paused = false; }, cancel: () => value.emit('done', {}, 'cancelled') });
   return value;
 }
 test('下载跟踪真实字节，支持暂停继续，完成后按账号打开原路径', () => fixture((downloads, store) => {
@@ -28,3 +28,33 @@ test('重启后中断记录不能冒充正在下载，取消不删除已下载�
   assert.throws(() => downloads.discard('a', id)); downloads.control('a', id, 'cancel');
   assert.equal(downloads.list('a')[0].status, 'cancelled'); downloads.discard('a', id); assert.deepEqual(downloads.list('a'), []);
 }));
+test('中断重试取消旧任务未确认结束前不释放占用，确认结束后保留失败记录可再次重试', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workforce-downloads-'));
+  try {
+    const store = new Transfers(dir); const downloads = new Downloads(store); const source = item();
+    let cancelCalls = 0; source.cancel = () => { cancelCalls++; };
+    const id = downloads.attach('a', source, { attachmentRefId: '1' });
+    source.emit('updated', {}, 'interrupted');
+    assert.equal(downloads.list('a')[0].status, 'failed');
+    await assert.rejects(downloads.prepareRetry('a', id, { timeoutMs: 10 }), /未结束|仍在写入|稍后重试/);
+    assert.equal(cancelCalls, 1);
+    assert.deepEqual(downloads.list('a').map(row => [row.id, row.status]), [[id, 'failed']]);
+    source.emit('done', {}, 'cancelled');
+    assert.deepEqual(downloads.list('a').map(row => [row.id, row.status]), [[id, 'failed']]);
+    await downloads.prepareRetry('a', id, { timeoutMs: 10 });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+test('中断重试等待旧任务取消真正完成后再返回', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workforce-downloads-'));
+  try {
+    const store = new Transfers(dir); const downloads = new Downloads(store); const source = item();
+    let cancelCalls = 0; source.cancel = () => { cancelCalls++; setTimeout(() => source.emit('done', {}, 'cancelled'), 5); };
+    const id = downloads.attach('a', source, { attachmentRefId: '1' });
+    source.emit('updated', {}, 'interrupted');
+    let settled = false;
+    const pending = downloads.prepareRetry('a', id, { timeoutMs: 100 }).then(() => { settled = true; });
+    assert.equal(cancelCalls, 1); assert.equal(settled, false);
+    await pending; assert.equal(settled, true);
+    assert.deepEqual(downloads.list('a').map(row => [row.id, row.status]), [[id, 'failed']]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

@@ -199,12 +199,14 @@ async function submitFolder() {
     showFolder.value = false; folderName.value = ''; await refresh();
   } catch (cause) { fail(cause, '创建失败'); } finally { saving.value = false; }
 }
-async function download(file: EmployeeFileResponse) {
+async function download(file: EmployeeFileResponse, retryOf?: string) {
   menu.value = null;
   try {
     const ticket = await fileApi.createDownloadTicket(file.attachmentRefId, 'SINGLE');
     const url = fileApi.downloadUrl(ticket.ticketNo);
-    if (window.workforceDesktop) await window.workforceDesktop.download(url, { attachmentRefId: String(file.attachmentRefId) });
+    const metadata: { attachmentRefId: string; retryOf?: string } = { attachmentRefId: String(file.attachmentRefId) };
+    if (retryOf) metadata.retryOf = retryOf;
+    if (window.workforceDesktop) await window.workforceDesktop.download(url, metadata);
     else await downloadFile(url);
     remember(file); await refreshTransfers();
   } catch (cause) { fail(cause, '下载失败'); }
@@ -239,7 +241,7 @@ async function transferAction(row: TransferRecord, action: 'pause' | 'resume' | 
       const context = await currentContext(); if (context) await window.workforceDesktop!.openDownload(context, row.id, action === 'location');
     } else if (action === 'resume' && row.direction === 'download' && row.status === 'failed') {
       if (!row.attachmentRefId) throw new Error('请从原文件重新下载');
-      await download({ attachmentRefId: row.attachmentRefId, displayName: row.fileName });
+      await download({ attachmentRefId: row.attachmentRefId, displayName: row.fileName }, row.id);
     } else await controlTransfer(row, action);
     if (row.direction === 'upload' && action === 'resume') await refresh();
   } catch (cause) { fail(cause, '传输操作失败'); }

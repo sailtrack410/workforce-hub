@@ -47,7 +47,7 @@ let reminderTimer;
 let remindersOffline = false;
 const notifications = new Map();
 const notified = new Set();
-const downloadPaths = new Set();
+const downloadPaths = new Map();
 const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 let offlineDeadline;
 let offlineExpiryTimer;
@@ -576,14 +576,16 @@ app.whenReady().then(async () => {
   const session = require('electron').session.defaultSession;
   session.on('will-download', (_event, item) => {
     try {
-      const target = downloadPath(preferences.get().downloadDirectory, item.getFilename(), downloadPaths);
-      downloadPaths.add(target);
-      item.once('done', () => downloadPaths.delete(target));
-      item.setSavePath(target);
       const url = item.getURLChain()[0] || item.getURL();
-      const pending = pendingDownloads.get(url)?.shift();
-      if (!pendingDownloads.get(url)?.length) pendingDownloads.delete(url);
+      const queue = pendingDownloads.get(url);
+      const pending = queue?.shift();
+      if (!queue?.length) pendingDownloads.delete(url);
       if (pending && pending.scope !== activeAccount?.scope) { item.cancel(); return; }
+      const target = downloadPath(preferences.get().downloadDirectory, item.getFilename(), downloadPaths);
+      const owner = {};
+      downloadPaths.set(target, owner);
+      item.once('done', () => { if (downloadPaths.get(target) === owner) downloadPaths.delete(target); });
+      item.setSavePath(target);
       if (activeAccount) downloads.attach(activeAccount.scope, item, pending?.metadata);
     }
     catch { item.cancel(); dialog.showErrorBox('下载失败', '下载目录不可写，请在设置中更改目录'); }
@@ -653,14 +655,23 @@ app.whenReady().then(async () => {
     return updateReminderConnectivity(await checkAccountConnectivity(cacheContext, offline === true, urgent === true));
   });
   reminderTimer = setInterval(checkReminders, 30000); reminderTimer.unref();
-  handle('desktop:download', (event, rawUrl, metadata) => {
+  handle('desktop:download', async (event, rawUrl, metadata) => {
     const url = new URL(rawUrl, mainWindow.webContents.getURL());
     const origin = new URL(mainWindow.webContents.getURL()).origin;
     if (!['http:', 'https:'].includes(url.protocol) || url.origin !== origin) throw new Error('下载地址无效');
     if (!/^\/api\/employee\/(files|im\/attachments|workflow\/attachments)\/download\//.test(url.pathname)) throw new Error('下载地址无效');
+    const parsed = {};
+    if (metadata && /^\d+$/.test(String(metadata.attachmentRefId))) parsed.attachmentRefId = String(metadata.attachmentRefId);
+    if (metadata && typeof metadata.retryOf === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(metadata.retryOf)) parsed.retryOf = metadata.retryOf;
+    const scope = activeAccount?.scope;
+    if (parsed.retryOf) {
+      if (!scope) throw new Error('本地账号已切换，请重新加载');
+      await downloads.prepareRetry(scope, parsed.retryOf);
+      if (activeAccount?.scope !== scope) throw new Error('本地账号已切换，请重新加载');
+    }
     if (activeAccount) {
       const queue = pendingDownloads.get(url.href) || [];
-      queue.push({ scope: activeAccount.scope, metadata: metadata && /^\d+$/.test(String(metadata.attachmentRefId)) ? { attachmentRefId: String(metadata.attachmentRefId) } : {} });
+      queue.push({ scope: activeAccount.scope, metadata: parsed });
       pendingDownloads.set(url.href, queue);
     }
     event.sender.downloadURL(url.href, { headers: { 'X-Workforce-Client': 'desktop' } });
