@@ -515,7 +515,7 @@ app.whenReady().then(async () => {
     diagnostics.write('info', 'cache-cleared');
   });
   handle('storage:open-downloads', async () => { fs.mkdirSync(preferences.get().downloadDirectory, { recursive: true }); return shell.openPath(preferences.get().downloadDirectory); });
-  handle('media:get', async (event, context, key, rawUrl) => {
+  handle('media:get', async (event, context, key, rawUrl, reportMissing) => {
     const signal = event.sender === imageViewerWindow?.webContents ? imageViewerRequests?.signal : undefined;
     const scope = requireCache(context);
     if (typeof key !== 'string' || key.length > 512) throw new Error('媒体标识无效');
@@ -525,13 +525,21 @@ app.whenReady().then(async () => {
     if (!['http:', 'https:'].includes(url.protocol) || ![new URL(mainWindow.webContents.getURL()).origin, backendOrigin].includes(url.origin)) throw new Error('媒体地址无效');
     try {
       const response = await require('electron').session.defaultSession.fetch(url.href, { headers: { 'X-Workforce-Client': 'desktop' }, redirect: 'error', signal });
-      if ([401, 403, 404].includes(response.status)) { assets.remove(scope, key); return null; }
+      if ([401, 403, 404].includes(response.status)) {
+        if (cacheContext !== context || signal?.aborted) return null;
+        assets.remove(scope, key);
+        // 仅显式区分资源缺失；无权限、失效会话和网络错误不能触发原图回退。
+        return reportMissing === true && response.status === 404 ? 404 : null;
+      }
       if (!response.ok) throw new Error('媒体获取失败');
       if (Number(response.headers.get('content-length')) > 15 * 1024 * 1024) throw new Error('媒体过大');
       const reader = response.body.getReader(), chunks = []; let bytes = 0;
       while (true) { const item = await reader.read(); if (item.done) break; bytes += item.value.length; if (bytes > 15 * 1024 * 1024) { await reader.cancel(); throw new Error('媒体过大'); } chunks.push(item.value); }
       requireCache(context);
-      const entry = assets.put(scope, key, Buffer.concat(chunks), response.headers.get('content-type')?.split(';')[0]);
+      // 头像缩略图票可能直接返回原图，不让原图占用后续缩略图的缓存键。
+      const originalAvatar = /^avatar:\d+:THUMB$/.test(key) && response.headers.get('X-Workforce-Avatar-Variant') === 'ORIGINAL';
+      const cacheKey = originalAvatar ? key.slice(0, -':THUMB'.length) : key;
+      const entry = assets.put(scope, cacheKey, Buffer.concat(chunks), response.headers.get('content-type')?.split(';')[0]);
       return `data:${entry.mime};base64,${entry.base64}`;
     } catch { return !signal?.aborted && cacheContext === context && cached ? `data:${cached.mime};base64,${cached.base64}` : null; }
   }, { viewer: true });

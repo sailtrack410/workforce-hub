@@ -25,6 +25,20 @@ it('消息在线分页失败不使用普通 GET 快照冒充实时响应', async
   expect(cacheGet).not.toHaveBeenCalled();
 });
 
+it('头像可按 THUMB 申请内联票据，原图与普通文件下载不附带图片档位', async () => {
+  const fetcher = mockFetch('{"ticketNo":"DL1"}');
+  const id = '9007199254740993';
+  await fileApi.createDownloadTicket(id, 'INLINE', 'THUMB');
+  await fileApi.createDownloadTicket(id);
+  await fileApi.createDownloadTicket(id, 'ATTACHMENT');
+  expect(fetcher.mock.calls[0][0]).toBe('/api/employee/files/9007199254740993/download-tickets');
+  expect(fetcher.mock.calls.map(([, init]) => JSON.parse(init!.body as string))).toEqual([
+    { downloadType: 'INLINE', imageVariant: 'THUMB' },
+    { downloadType: 'INLINE' },
+    { downloadType: 'ATTACHMENT' },
+  ]);
+});
+
 it('消息图片取用按档位申请下载票据，未指定档位时保持原请求体', async () => {
   const fetcher = mockFetch('{"ticketNo":"DL1","downloadUrl":"/api/employee/im/attachments/download/DL1"}');
   await imApi.createMessageAttachmentDownloadTicket('1', '2', '3', 'INLINE', 'THUMB');

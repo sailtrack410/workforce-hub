@@ -34,6 +34,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -253,6 +255,74 @@ class ImageVariantServiceTest {
 
         assertEquals("application/pdf", object.mimeType());
         verify(attachmentRefRepository, never()).getAttachmentOrThrow(any());
+    }
+
+    @Test
+    void inlineAvatarPrefersReadyThumbAndDoesNotTreatFailureAsSkipped() {
+        stubAvatar();
+        ImageVariantRow ready = readyRow();
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(ready, ready,
+            new ImageVariantRow(FILE_OBJECT_ID, "LOCAL", "local", "2026/12/a.png", 800_000L,
+                "image/png", "FAILED", null, null, null, LocalDateTime.now()));
+        when(storageProvider.loadObject("local", ready.thumbObjectKey()))
+            .thenReturn(new StorageObjectResource(new ByteArrayResource(new byte[] {1}), 1L))
+            .thenThrow(new BizException(503, "暂不可用"));
+
+        var thumb = avatarThumb("image/png");
+        assertEquals("image/jpeg", thumb.mimeType());
+        assertFalse(thumb.originalFallback());
+        assertEquals(503, assertThrows(BizException.class,
+            () -> avatarThumb("image/png")).getHttpStatus().value());
+        assertEquals(404, assertThrows(BizException.class,
+            () -> avatarThumb("image/png")).getHttpStatus().value());
+        verify(storageProvider, never()).loadObject("local", ready.objectKey());
+    }
+
+    @Test
+    void skippedAvatarOnlyExpandsInlineThumbnailLimitForSupportedImages() {
+        stubAvatar();
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(
+            new ImageVariantRow(FILE_OBJECT_ID, "LOCAL", "local", "2026/12/a.png", 800_000L,
+                "image/png", "SKIPPED", null, null, null, null));
+        assertVariantUnavailable();
+        assertThrows(BizException.class, () -> avatarThumb("image/svg+xml"));
+        assertThrows(BizException.class, () -> service.loadForDownload(
+            88L, "LOCAL", "local", "2026/12/a.png", "image/png", "PREVIEW", true));
+        stubAttachment();
+        assertThrows(BizException.class, () -> avatarThumb("image/png"));
+        verify(storageProvider, never()).loadObject(any(), any());
+    }
+
+    @Test
+    void skippedAvatarChecksStoredLengthAndActualBytesAgainstUploadLimit() {
+        stubAvatar();
+        int limit = 5 * 1024 * 1024;
+        when(fileObjectRepository.findImageVariantById(FILE_OBJECT_ID)).thenReturn(
+            new ImageVariantRow(FILE_OBJECT_ID, "LOCAL", "local", "2026/12/a.png", (long) limit,
+                "image/png", "SKIPPED", null, null, null, null));
+        var bytes = new ByteArrayResource(new byte[limit]);
+        when(storageProvider.loadObject("local", "2026/12/a.png")).thenReturn(
+            new StorageObjectResource(bytes, (long) limit),
+            new StorageObjectResource(bytes, limit + 1L),
+            new StorageObjectResource(bytes, null),
+            new StorageObjectResource(bytes, limit - 1L));
+        var result = avatarThumb("image/png");
+        assertTrue(result.originalFallback());
+        assertEquals(limit, result.size());
+        for (int i = 0; i < 3; i++) {
+            assertEquals(404, assertThrows(BizException.class,
+                () -> avatarThumb("image/png")).getHttpStatus().value());
+        }
+    }
+
+    private ImageVariantService.DownloadObject avatarThumb(String mimeType) {
+        return service.loadForDownload(88L, "LOCAL", "local", "2026/12/a.png", mimeType, "THUMB", true);
+    }
+
+    private void stubAvatar() {
+        when(attachmentRefRepository.getAttachmentOrThrow(88L)).thenReturn(new AttachmentRow(
+            88L, FILE_OBJECT_ID, "USER_AVATAR", null, "a.png", "USER", 1L,
+            null, null, null, 0, "image/png", 800_000L, "sha", "CLEAN"));
     }
 
     @Test

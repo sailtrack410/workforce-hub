@@ -20,6 +20,7 @@ interface WorkforceDesktopBridge {
   reportError(kind: string): Promise<void>;
   checkReminders(context: string, offline: boolean): Promise<void>;
   media(context: string, key: string, url?: string): Promise<string | null>;
+  media(context: string, key: string, url: string, reportMissing: true): Promise<string | null | 404>;
   stageUpload(context: string, id: string, bytes: number[], metadata: import('./src/services/transfers').UploadRecord): Promise<void>;
   uploads(context: string): Promise<import('./src/services/transfers').UploadRecord[]>;
   readUpload(context: string, id: string): Promise<import('./src/services/transfers').UploadRecord & { bytes: number[] }>;

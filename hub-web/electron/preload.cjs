@@ -19,7 +19,7 @@ contextBridge.exposeInMainWorld('workforceDesktop', {
   exportDiagnostics: () => ipcRenderer.invoke('diagnostics:export'),
   reportError: (kind) => ipcRenderer.invoke('diagnostics:error', kind),
   checkReminders: (context, offline) => ipcRenderer.invoke('reminders:check', context, offline),
-  media: (context, key, url) => ipcRenderer.invoke('media:get', context, key, url),
+  media: (context, key, url, reportMissing) => ipcRenderer.invoke('media:get', context, key, url, reportMissing),
   stageUpload: (context, id, bytes, metadata) => ipcRenderer.invoke('transfers:stage', context, id, bytes, metadata),
   uploads: (context) => ipcRenderer.invoke('transfers:list', context),
   readUpload: (context, id) => ipcRenderer.invoke('transfers:read', context, id),

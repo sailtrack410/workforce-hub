@@ -7,24 +7,38 @@ import { useSessionStore } from '@/stores/session';
 // 同一账号下，列表、标题和多条消息共享一次加载。最后一处卸载后释放浏览器图片。
 const avatars = new WeakMap<CurrentUserResponse, Map<string, { url: Promise<string>; users: number }>>();
 
-async function loadAvatar(id: EntityId, user: CurrentUserResponse) {
-  const session = useSessionStore();
+async function loadAvatar(id: EntityId, isCurrent: () => boolean) {
   const context = await currentContext();
   const desktop = window.workforceDesktop;
   const key = `avatar:${id}`;
+  const thumbKey = `${key}:THUMB`;
   if (desktop && context) {
-    const cached = await desktop.media(context, key);
+    // 保留旧版原图缓存的离线可用性，和新缩略图分开存放。
+    const cached = await desktop.media(context, thumbKey) || await desktop.media(context, key);
     if (cached) return cached;
   }
-  if (session.user !== user) return '';
-  const ticket = await fileApi.createDownloadTicket(id, 'INLINE');
-  if (session.user !== user) return '';
-  const url = fileApi.downloadUrl(ticket.ticketNo);
-  if (desktop && context) return await desktop.media(context, key, url) || '';
 
-  // 下载地址只能使用一次，浏览器端共享下载后的图片。
-  const response = await fetch(url, { credentials: 'same-origin' });
-  return response.ok ? URL.createObjectURL(await response.blob()) : '';
+  // 历史头像可能还没有派生图；只有下载缩略图时的 404 才换新票回退一次。
+  for (const thumb of [true, false]) {
+    if (!isCurrent()) return '';
+    const ticket = thumb
+      ? await fileApi.createDownloadTicket(id, 'INLINE', 'THUMB')
+      : await fileApi.createDownloadTicket(id, 'INLINE');
+    if (!isCurrent()) return '';
+    const url = fileApi.downloadUrl(ticket.ticketNo);
+    if (desktop && context) {
+      if (!thumb) return await desktop.media(context, key, url) || '';
+      const result = await desktop.media(context, thumbKey, url, true);
+      if (result === 404) continue;
+      return result || '';
+    }
+
+    // 下载地址只能使用一次，浏览器端共享下载后的图片。
+    const response = await fetch(url, { credentials: 'same-origin' });
+    if (thumb && response.status === 404) continue;
+    return response.ok ? URL.createObjectURL(await response.blob()) : '';
+  }
+  return '';
 }
 
 export function useAvatar(attachmentId: () => EntityId | null | undefined) {
@@ -41,7 +55,8 @@ export function useAvatar(attachmentId: () => EntityId | null | undefined) {
     }
     let entry = cache.get(key);
     if (!entry) {
-      entry = { url: loadAvatar(id, user).catch(() => ''), users: 0 };
+      const isCurrent = () => session.user === user && cache.get(key) === entry;
+      entry = { url: loadAvatar(id, isCurrent).catch(() => ''), users: 0 };
       cache.set(key, entry);
     }
     entry.users++;

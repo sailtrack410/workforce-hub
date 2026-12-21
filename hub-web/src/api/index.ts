@@ -209,8 +209,9 @@ export const fileApi = {
     ownerId?: EntityId | null;
     displayName: string;
   }) => http.post<AttachmentRefResponse>('/api/employee/files/confirm-upload', request),
-  createDownloadTicket: (attachmentRefId: EntityId, downloadType: 'INLINE' | 'ATTACHMENT' = 'INLINE') =>
-    http.post<DownloadTicketResponse>(`/api/employee/files/${id(attachmentRefId)}/download-tickets`, { downloadType }),
+  createDownloadTicket: (attachmentRefId: EntityId, downloadType: 'INLINE' | 'ATTACHMENT' = 'INLINE', imageVariant?: ImageVariant) =>
+    http.post<DownloadTicketResponse>(`/api/employee/files/${id(attachmentRefId)}/download-tickets`,
+      imageVariant ? { downloadType, imageVariant } : { downloadType }),
   downloadUrl: (ticketNo: string) => `/api/employee/files/download/${encodeURIComponent(ticketNo)}`,
   browser: (query: { folderId?: EntityId; keyword?: string; fileType?: string } = {}) =>
     http.get<EmployeeFileBrowserResponse>('/api/employee/files/browser', query),

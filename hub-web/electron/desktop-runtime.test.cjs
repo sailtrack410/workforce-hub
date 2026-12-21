@@ -161,6 +161,64 @@ test('原生目录选择写入配置，实际下载事件使用该目录，后�
 });
 
 
+test('内联头像回退原图只写原图缓存，真正的缩略图和其他媒体仍使用各自的键', async () => {
+  const r = await runtime();
+  try {
+    await r.invoke('cache:bind-account');
+    const context = await r.invoke('cache:context');
+    const media = (...args) => r.invoke('media:get', context, ...args);
+    const avatar = 'avatar:9007199254740993';
+    const url = '/api/employee/files/download/sample';
+    const thumb = avatar + ':THUMB';
+    const fetch = r.session.fetch;
+    r.session.fetch = async () => new Response(new Uint8Array([1, 2, 3]), {
+      headers: { 'content-type': 'image/webp', 'X-Workforce-Avatar-Variant': 'ORIGINAL' },
+    });
+    const original = await media(thumb, url, true);
+    assert.match(original, /^data:image\/webp;base64,/);
+    assert.equal(await media(thumb), null);
+    assert.equal(await media(avatar), original);
+    await media('chat:23:THUMB', url, true);
+    assert.equal(await media('chat:23:THUMB'), original);
+    assert.equal(await media('chat:23'), null);
+    r.session.fetch = fetch;
+    const small = await media(thumb, url, true);
+    assert.match(small, /^data:image\/png;base64,/);
+    assert.equal(await media(thumb), small);
+    assert.equal(await media(avatar), original);
+  } finally { r.cleanup(); }
+});
+
+test('媒体桥仅在调用方明确请求时返回 404，权限拒绝和网络故障不能冒充缺图', async () => {
+  const r = await runtime();
+  try {
+    let bridge;
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'preload.cjs'), 'utf8'), {
+      process: { platform: 'darwin', env: {} },
+      require: () => ({
+        contextBridge: { exposeInMainWorld: (_, api) => { bridge = api; } },
+        ipcRenderer: { invoke: r.invoke },
+      }),
+    });
+    await bridge.bindCacheAccount();
+    const context = await bridge.cacheContext();
+    const key = 'avatar:3:THUMB';
+    const url = '/api/employee/files/download/DL3';
+    assert.equal(await bridge.media(context, key), null);
+    assert.match(await bridge.media(context, key, url, true), /^data:image\/png;base64,/);
+    r.session.fetch = async () => new Response(null, { status: 404 });
+    assert.equal(await bridge.media(context, key, url, true), 404);
+    assert.equal(await bridge.media(context, key), null);
+    assert.equal(await bridge.media(context, key, url), null);
+    for (const status of [401, 403, 410, 503]) {
+      r.session.fetch = async () => new Response(null, { status });
+      assert.equal(await bridge.media(context, key, url, true), null);
+    }
+    r.session.fetch = async () => { throw new Error('offline'); };
+    assert.equal(await bridge.media(context, key, url, true), null);
+  } finally { r.cleanup(); }
+});
+
 test('图片查看独立窗口加载静态入口与初始清单，可左右切换并读写本地媒体', async () => {
   const r = await runtime();
   try {
