@@ -42,7 +42,10 @@ let diagnostics;
 let assets;
 let transfers;
 let downloads;
+let downloadSession = 0;
 const pendingDownloads = new Map();
+const PENDING_DOWNLOAD_TTL_MS = 10 * 60_000;
+const MAX_PENDING_DOWNLOADS = 200;
 let reminderTimer;
 let remindersOffline = false;
 const notifications = new Map();
@@ -65,12 +68,47 @@ function closeImageViewer(destroy = true) {
   if (destroy && viewer && !viewer.isDestroyed()) viewer.destroy();
 }
 
+function prunePendingDownloads(now = Date.now()) {
+  const entries = [];
+  for (const [url, queue] of pendingDownloads) {
+    const kept = queue.filter(entry => now - entry.createdAt < PENDING_DOWNLOAD_TTL_MS);
+    if (kept.length) pendingDownloads.set(url, kept); else pendingDownloads.delete(url);
+    entries.push(...kept);
+  }
+  if (entries.length <= MAX_PENDING_DOWNLOADS) return;
+  entries.sort((a, b) => a.createdAt - b.createdAt);
+  const drop = new Set(entries.slice(0, entries.length - MAX_PENDING_DOWNLOADS));
+  for (const [url, queue] of pendingDownloads) {
+    const kept = queue.filter(entry => !drop.has(entry));
+    if (kept.length) pendingDownloads.set(url, kept); else pendingDownloads.delete(url);
+  }
+}
+
+function queuePendingDownload(url, metadata) {
+  prunePendingDownloads();
+  const queue = pendingDownloads.get(url) || [];
+  const pending = { scope: activeAccount?.scope, session: downloadSession, metadata, createdAt: Date.now() };
+  queue.push(pending);
+  pendingDownloads.set(url, queue);
+  return pending;
+}
+
+function removePendingDownload(url, pending) {
+  if (!pending) return;
+  const queue = pendingDownloads.get(url);
+  if (!queue) return;
+  const index = queue.indexOf(pending);
+  if (index >= 0) queue.splice(index, 1);
+  if (!queue.length) pendingDownloads.delete(url);
+}
+
 function clearAccountResources() {
   lastConnectivityProbe = undefined;
   remindersOffline = false;
   closeImageViewer();
+  downloadSession += 1;
   downloads?.cancelAll();
-  pendingDownloads.clear();
+  prunePendingDownloads();
   for (const notification of notifications.values()) notification.close();
   notifications.clear();
   notified.clear();
@@ -286,8 +324,10 @@ async function createWindow() {
   mainWindow.webContents.session.webRequest.onCompleted(
     { urls: ['http://127.0.0.1/*', 'http://localhost/*'] }, renewSession);
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (new URL(url).origin === new URL(mainWindow.webContents.getURL()).origin && /\/api\/employee\/(files|im\/attachments|workflow\/attachments)\/download\//.test(new URL(url).pathname)) {
-      mainWindow.webContents.downloadURL(url, { headers: { 'X-Workforce-Client': 'desktop' } });
+    const target = new URL(url);
+    if (target.origin === new URL(mainWindow.webContents.getURL()).origin && /\/api\/employee\/(files|im\/attachments|workflow\/attachments)\/download\//.test(target.pathname)) {
+      queuePendingDownload(target.href, {});
+      mainWindow.webContents.downloadURL(target.href, { headers: { 'X-Workforce-Client': 'desktop' } });
       return { action: 'deny' };
     }
     void shell.openExternal(url);
@@ -580,7 +620,7 @@ app.whenReady().then(async () => {
       const queue = pendingDownloads.get(url);
       const pending = queue?.shift();
       if (!queue?.length) pendingDownloads.delete(url);
-      if (pending && pending.scope !== activeAccount?.scope) { item.cancel(); return; }
+      if (pending && (pending.session !== downloadSession || pending.scope !== activeAccount?.scope)) { item.cancel(); return; }
       const target = downloadPath(preferences.get().downloadDirectory, item.getFilename(), downloadPaths);
       const owner = {};
       downloadPaths.set(target, owner);
@@ -668,26 +708,16 @@ app.whenReady().then(async () => {
     if (metadata && /^\d+$/.test(String(metadata.attachmentRefId))) parsed.attachmentRefId = String(metadata.attachmentRefId);
     if (metadata && typeof metadata.retryOf === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(metadata.retryOf)) parsed.retryOf = metadata.retryOf;
     const scope = activeAccount?.scope;
+    const session = downloadSession;
+    if (!scope) throw new Error('本地账号已切换，请重新加载');
     if (parsed.retryOf) {
-      if (!scope) throw new Error('本地账号已切换，请重新加载');
       await downloads.prepareRetry(scope, parsed.retryOf);
-      if (activeAccount?.scope !== scope) throw new Error('本地账号已切换，请重新加载');
+      if (activeAccount?.scope !== scope || downloadSession !== session) throw new Error('本地账号已切换，请重新加载');
     }
-    let pending;
-    if (activeAccount) {
-      const queue = pendingDownloads.get(url.href) || [];
-      pending = { scope: activeAccount.scope, metadata: parsed };
-      queue.push(pending);
-      pendingDownloads.set(url.href, queue);
-    }
+    const pending = queuePendingDownload(url.href, parsed);
     try { event.sender.downloadURL(url.href, { headers: { 'X-Workforce-Client': 'desktop' } }); }
     catch (error) {
-      const queue = pendingDownloads.get(url.href);
-      if (queue) {
-        const index = queue.indexOf(pending);
-        if (index >= 0) queue.splice(index, 1);
-        if (!queue.length) pendingDownloads.delete(url.href);
-      }
+      removePendingDownload(url.href, pending);
       throw error;
     }
   });

@@ -153,6 +153,36 @@ test('缓存身份由主进程核实，切换账号拒绝旧上下文，退出�
   } finally { r.cleanup(); }
 });
 
+test('Review01 旧会话的重试迟到时，不能分配给新账号或写入新账号的传输中心', async () => {
+  const r = await runtime();
+  try {
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const firstURL = '/api/employee/files/download/DL201';
+    const nextURL = '/api/employee/files/download/DL202';
+    const meta = { attachmentRefId: '801' };
+    const first = downloadItem(firstURL, 'fixture-a.txt');
+    await r.invoke('desktop:download', firstURL, meta);
+    r.session.emit('will-download', {}, first);
+    first.emit('done', {}, 'interrupted');
+    const [failed] = r.invoke('downloads:list', ctx);
+    assert.equal(failed.status, 'failed');
+    await r.invoke('desktop:download', nextURL, { ...meta, retryOf: failed.id });
+    await r.invoke('cache:logout');
+    r.setUser({ userId: '1002', displayName: 'Fixture B' });
+    await r.invoke('cache:bind-account');
+    const secondCtx = await r.invoke('cache:context');
+    const late = downloadItem(nextURL, 'fixture-a.txt');
+    r.session.emit('will-download', {}, late);
+    if (!late.cancelled) late.emit('done', {}, 'completed');
+    const result = {
+      cancelled: late.cancelled, pathAssigned: !!late.target,
+      rows: r.invoke('downloads:list', secondCtx).map(row => [row.fileName, row.status]),
+    };
+    assert.deepEqual(result, { cancelled: true, pathAssigned: false, rows: [] });
+  } finally { r.cleanup(); }
+});
+
 test('原生目录选择写入配置，实际下载事件使用该目录，后台关闭保留窗口', async () => {
   const r = await runtime();
   try {
@@ -630,5 +660,41 @@ test('后台联网核验不会将同一用户名下另一租户附着到现有�
     assert.equal(await r.invoke('cache:connectivity', '1001', 'fixture-a', false, true), null);
     assert.equal(r.windows[1].destroyed, true);
     assert.equal(await r.invoke('cache:context'), null);
+  } finally { r.cleanup(); }
+});
+
+test('直接切换账号和同账号重登后丢弃迟到下载，新账号同名与合法无待关联下载正常', async () => {
+  const r = await runtime();
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const staleDirect = '/api/employee/files/download/DL301';
+    await r.invoke('desktop:download', staleDirect, { attachmentRefId: '901' });
+    r.setUser({ userId: '1002', displayName: 'Fixture B' });
+    await r.invoke('cache:bind-account');
+    const contextB = await r.invoke('cache:context');
+    const directLate = downloadItem(staleDirect, 'same.txt');
+    r.session.emit('will-download', {}, directLate);
+    assert.deepEqual({ cancelled: directLate.cancelled, target: directLate.target, rows: r.invoke('downloads:list', contextB) }, { cancelled: true, target: undefined, rows: [] });
+    const staleRelogin = '/api/employee/files/download/DL302';
+    await r.invoke('desktop:download', staleRelogin, { attachmentRefId: '902' });
+    await r.invoke('cache:logout');
+    await r.invoke('cache:bind-account');
+    const reloginCtx = await r.invoke('cache:context');
+    const reloginLate = downloadItem(staleRelogin, 'same.txt');
+    r.session.emit('will-download', {}, reloginLate);
+    assert.deepEqual({ cancelled: reloginLate.cancelled, target: reloginLate.target, rows: r.invoke('downloads:list', reloginCtx) }, { cancelled: true, target: undefined, rows: [] });
+    const normalUrl = '/api/employee/files/download/DL303';
+    await r.invoke('desktop:download', normalUrl, { attachmentRefId: '903' });
+    const normal = downloadItem(normalUrl, 'same.txt');
+    r.session.emit('will-download', {}, normal);
+    assert.equal(normal.target, path.join(r.dir, 'same.txt'));
+    normal.emit('done', {}, 'completed');
+    assert.deepEqual(r.invoke('downloads:list', reloginCtx).map(row => [row.fileName, row.status, row.savePath]), [['same.txt', 'done', path.join(r.dir, 'same.txt')]]);
+    const legacy = downloadItem('/api/employee/files/download/legacy.txt', 'legacy.txt');
+    r.session.emit('will-download', {}, legacy);
+    assert.equal(legacy.target, path.join(r.dir, 'legacy.txt'));
+    legacy.emit('done', {}, 'completed');
+    assert.equal(r.invoke('downloads:list', reloginCtx).length, 2);
   } finally { r.cleanup(); }
 });
