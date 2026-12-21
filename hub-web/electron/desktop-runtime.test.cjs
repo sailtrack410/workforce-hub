@@ -161,6 +161,36 @@ test('原生目录选择写入配置，实际下载事件使用该目录，后�
 });
 
 
+test('媒体桥仅在调用方明确请求时返回 404，权限拒绝和网络故障不能冒充缺图', async () => {
+  const r = await runtime();
+  try {
+    let bridge;
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'preload.cjs'), 'utf8'), {
+      process: { platform: 'darwin', env: {} },
+      require: () => ({
+        contextBridge: { exposeInMainWorld: (_, api) => { bridge = api; } },
+        ipcRenderer: { invoke: r.invoke },
+      }),
+    });
+    await bridge.bindCacheAccount();
+    const context = await bridge.cacheContext();
+    const key = 'avatar:3:THUMB';
+    const url = '/api/employee/files/download/DL3';
+    assert.equal(await bridge.media(context, key), null);
+    assert.match(await bridge.media(context, key, url, true), /^data:image\/png;base64,/);
+    r.session.fetch = async () => new Response(null, { status: 404 });
+    assert.equal(await bridge.media(context, key, url, true), 404);
+    assert.equal(await bridge.media(context, key), null);
+    assert.equal(await bridge.media(context, key, url), null);
+    for (const status of [401, 403, 410, 503]) {
+      r.session.fetch = async () => new Response(null, { status });
+      assert.equal(await bridge.media(context, key, url, true), null);
+    }
+    r.session.fetch = async () => { throw new Error('offline'); };
+    assert.equal(await bridge.media(context, key, url, true), null);
+  } finally { r.cleanup(); }
+});
+
 test('图片查看独立窗口加载静态入口与初始清单，可左右切换并读写本地媒体', async () => {
   const r = await runtime();
   try {
