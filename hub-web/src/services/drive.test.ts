@@ -5,7 +5,12 @@ import DriveView from '@/views/DriveView.vue';
 import { startDriveUpload } from '@/services/transfers';
 
 vi.mock('vue', async original => ({ ...await original<typeof import('vue')>(), onMounted: vi.fn(), onBeforeUnmount: vi.fn(), useSSRContext: () => ({ modules: new Set() }) }));
-vi.mock('@/api', () => ({ fileApi: { browser: vi.fn(), list: vi.fn(), recycleBin: vi.fn(), folders: vi.fn(), quota: vi.fn(), move: vi.fn(), trash: vi.fn(), restore: vi.fn() } }));
+vi.mock('@/api', async original => ({
+  fileApi: {
+    ...(await original<typeof import('@/api')>()).fileApi,
+    browser: vi.fn(), list: vi.fn(), recycleBin: vi.fn(), folders: vi.fn(), quota: vi.fn(), move: vi.fn(), trash: vi.fn(), restore: vi.fn(),
+  },
+}));
 vi.mock('@/stores/session', () => ({ useSessionStore: () => ({ user: { userId: '9007199254740993' } }) }));
 vi.mock('@/services/transfers', () => ({ transferRecords: { value: [] }, refreshTransfers: vi.fn(async () => undefined), startDriveUpload: vi.fn(), controlTransfer: vi.fn(), clearCompletedTransfers: vi.fn() }));
 vi.mock('@/composables/useToast', () => ({ useToast: () => ({ message: '', show: vi.fn() }) }));
@@ -51,6 +56,41 @@ it('文件类型筛选只展示对应文件，收藏与多选仅包含当前结�
   view.toggleAll(); expect(view.selected.value).toEqual(['2']);
   view.typeFilter.value = 'all'; view.favorites.value = ['2']; view.section.value = 'favorites';
   expect(view.files.value.map((row: any) => row.attachmentRefId)).toEqual(['2']);
+});
+function mockDownloadRequests() {
+  vi.stubGlobal('document', { cookie: 'XSRF-TOKEN=fixture' });
+  vi.stubGlobal('localStorage', { setItem: vi.fn() });
+  let number = 0;
+  const request = vi.fn<typeof fetch>(async () => Response.json({ code: 0, data: { ticketNo: 'DL' + ++number } }));
+  vi.stubGlobal('fetch', request);
+  return request;
+}
+it('云空间单文件下载按附件 ID 申请 SINGLE 票据，浏览器打开对应地址', async () => {
+  const request = mockDownloadRequests();
+  const open = vi.fn();
+  vi.stubGlobal('window', { open });
+  await setup().download(file());
+  expect(request).toHaveBeenCalledOnce();
+  expect(request).toHaveBeenCalledWith('/api/employee/files/9007199254740995/download-tickets',
+    expect.objectContaining({ method: 'POST', body: JSON.stringify({ downloadType: 'SINGLE' }) }));
+  expect(open).toHaveBeenCalledWith('/api/employee/files/download/DL1', '_blank', 'noopener');
+});
+it('桌面批量下载逐个申请 SINGLE 票据，失败重试重新取票并保留附件 ID', async () => {
+  const request = mockDownloadRequests();
+  const download = vi.fn();
+  vi.stubGlobal('window', { location: { protocol: 'http:' }, workforceDesktop: { download } });
+  const view = setup();
+  const rows = [file(), file('9007199254740997')];
+  view.browser.value = { ...response(), files: rows };
+  view.toggleAll();
+  await view.downloadSelected();
+  await view.transferAction({ id: 'failed', direction: 'download', status: 'failed', attachmentRefId: rows[0].attachmentRefId }, 'resume');
+  const ids = [rows[0].attachmentRefId, rows[1].attachmentRefId, rows[0].attachmentRefId];
+  expect(request.mock.calls.map(([url, init]) => [url, JSON.parse(init!.body as string)])).toEqual(
+    ids.map(id => [`/api/employee/files/${id}/download-tickets`, { downloadType: 'SINGLE' }]));
+  expect(download.mock.calls).toEqual(ids.map((attachmentRefId, i) => [
+    `/api/employee/files/download/DL${i + 1}`, { attachmentRefId },
+  ]));
 });
 it('批量移动保留失败项，目标目录原样传递大整数 ID', async () => {
   const view = setup(); view.targetFolder.value = folder;
