@@ -19,6 +19,7 @@ export const transferRecords = ref<TransferRecord[]>([]);
 export const DOWNLOAD_RETRY_TIMEOUT_MS = 15_000;
 export const downloadRetryPending = ref<Record<string, number>>({});
 const downloadRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const downloadRetryOwners = new Map<string, symbol>();
 const activeUploads = new Map<string, AbortController>();
 const uploadFiles = new Map<string, File>();
 const cancelling = new Set<string>();
@@ -31,32 +32,42 @@ function updateDownloadRetry(id: string, expiresAt: number | null) {
 export function isDownloadRetryPending(id: string) {
   return (downloadRetryPending.value[id] ?? 0) > Date.now();
 }
-function scheduleDownloadRetry(id: string, expiresAt: number) {
+function scheduleDownloadRetry(id: string, expiresAt: number, token: symbol) {
   const previous = downloadRetryTimers.get(id);
   if (previous) clearTimeout(previous);
   const timer = setTimeout(() => {
-    if (downloadRetryPending.value[id] !== expiresAt) return;
-    cancelDownloadRetry(id);
+    if (downloadRetryPending.value[id] !== expiresAt || downloadRetryOwners.get(id) !== token) return;
+    cancelDownloadRetry(id, token);
   }, Math.max(1, expiresAt - Date.now()));
   downloadRetryTimers.set(id, timer);
 }
+export function startDownloadRetry(id: string) {
+  if (isDownloadRetryPending(id)) return null;
+  const token = Symbol(id);
+  downloadRetryOwners.set(id, token);
+  const expiresAt = Date.now() + DOWNLOAD_RETRY_TIMEOUT_MS;
+  updateDownloadRetry(id, expiresAt);
+  scheduleDownloadRetry(id, expiresAt, token);
+  return token;
+}
 export function beginDownloadRetry(id: string) {
-  if (isDownloadRetryPending(id)) return false;
-  const expiresAt = Date.now() + DOWNLOAD_RETRY_TIMEOUT_MS;
-  updateDownloadRetry(id, expiresAt);
-  scheduleDownloadRetry(id, expiresAt);
-  return true;
+  return startDownloadRetry(id) !== null;
 }
-export function refreshDownloadRetry(id: string) {
+export function refreshDownloadRetry(id: string, token?: symbol) {
+  if (token && downloadRetryOwners.get(id) !== token) return;
   if (!downloadRetryPending.value[id]) return;
+  const owner = downloadRetryOwners.get(id);
+  if (!owner) return;
   const expiresAt = Date.now() + DOWNLOAD_RETRY_TIMEOUT_MS;
   updateDownloadRetry(id, expiresAt);
-  scheduleDownloadRetry(id, expiresAt);
+  scheduleDownloadRetry(id, expiresAt, owner);
 }
-export function cancelDownloadRetry(id: string) {
+export function cancelDownloadRetry(id: string, token?: symbol) {
+  if (token && downloadRetryOwners.get(id) !== token) return;
   const timer = downloadRetryTimers.get(id);
   if (timer) clearTimeout(timer);
   downloadRetryTimers.delete(id);
+  downloadRetryOwners.delete(id);
   if (id in downloadRetryPending.value) updateDownloadRetry(id, null);
 }
 async function transferScope() {
@@ -66,7 +77,7 @@ async function transferScope() {
     for (const controller of activeUploads.values()) controller.abort();
     activeUploads.clear(); uploadFiles.clear(); transferRecords.value = []; account = key;
     for (const timer of downloadRetryTimers.values()) clearTimeout(timer);
-    downloadRetryTimers.clear(); downloadRetryPending.value = {};
+    downloadRetryTimers.clear(); downloadRetryOwners.clear(); downloadRetryPending.value = {};
   }
   return context;
 }

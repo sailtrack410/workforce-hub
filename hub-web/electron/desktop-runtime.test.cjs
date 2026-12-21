@@ -814,3 +814,30 @@ test('失败任务退出切换其他账号再返回原账号仍可重试，迟�
     assert.deepEqual(done.map(row => [row.id, row.status, row.savePath]), [[failed.id, 'done', path.join(r.dir, 'slow.txt')]]);
   } finally { r.cleanup(); }
 });
+
+test('桌面下载 IPC 按登录上下文受理，旧上下文拒绝且合法无上下文入口仍兼容', async () => {
+  const r = await runtime();
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctxA = await r.invoke('cache:context');
+    const firstUrl = '/api/employee/files/download/DL501';
+    await r.invoke('desktop:download', firstUrl, { attachmentRefId: '501' }, ctxA);
+    const first = downloadItem(firstUrl, 'first.txt');
+    r.session.emit('will-download', {}, first); first.emit('done', {}, 'completed');
+    assert.deepEqual(r.invoke('downloads:list', ctxA).map(row => [row.fileName, row.status]), [['first.txt', 'done']]);
+    await r.invoke('cache:logout');
+    await r.invoke('cache:bind-account');
+    const ctxB = await r.invoke('cache:context');
+    assert.notEqual(ctxB, ctxA);
+    const before = r.downloads.length;
+    await assert.rejects(r.invoke('desktop:download', '/api/employee/files/download/DL502', { attachmentRefId: '502' }, ctxA), /本地账号已切换/);
+    assert.equal(r.downloads.length, before);
+    assert.deepEqual(r.invoke('downloads:list', ctxB).map(row => [row.fileName, row.status]), [['first.txt', 'done']]);
+    const legacyUrl = '/api/employee/files/download/DL503';
+    await r.invoke('desktop:download', legacyUrl, { attachmentRefId: '503' });
+    const legacy = downloadItem(legacyUrl, 'legacy.txt');
+    r.session.emit('will-download', {}, legacy); legacy.emit('done', {}, 'completed');
+    assert.deepEqual(r.invoke('downloads:list', ctxB).map(row => [row.fileName, row.status]).sort(), [['first.txt', 'done'], ['legacy.txt', 'done']]);
+  } finally { r.cleanup(); }
+});

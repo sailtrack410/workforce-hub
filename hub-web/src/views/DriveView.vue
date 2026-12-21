@@ -12,7 +12,7 @@ import { useToast } from '@/composables/useToast';
 import { useSessionStore } from '@/stores/session';
 import { currentContext } from '@/services/localData';
 import { useDriveBrowser, fileKind, formatSize, type DriveSection } from '@/services/drive';
-import { transferRecords, refreshTransfers, startDriveUpload, controlTransfer, clearCompletedTransfers, beginDownloadRetry, refreshDownloadRetry, cancelDownloadRetry, isDownloadRetryPending, type TransferRecord } from '@/services/transfers';
+import { transferRecords, refreshTransfers, startDriveUpload, controlTransfer, clearCompletedTransfers, startDownloadRetry, refreshDownloadRetry, cancelDownloadRetry, isDownloadRetryPending, type TransferRecord } from '@/services/transfers';
 import HubButton from '@/components/base/HubButton.vue';
 import HubDialog from '@/components/base/HubDialog.vue';
 import HubEmpty from '@/components/base/HubEmpty.vue';
@@ -201,20 +201,35 @@ async function submitFolder() {
 }
 async function download(file: EmployeeFileResponse, retryOf?: string) {
   menu.value = null;
-  if (retryOf && !beginDownloadRetry(retryOf)) return;
+  const bound = typeof window.workforceDesktop?.cacheContext === 'function';
+  const context = bound ? await currentContext() : null;
+  if (bound && !context) return;
+  const retryToken = retryOf ? startDownloadRetry(retryOf) : null;
+  if (retryOf && !retryToken) return;
   let launched = false;
   try {
     const ticket = await fileApi.createDownloadTicket(file.attachmentRefId, 'SINGLE');
+    if (bound && await currentContext() !== context) {
+      if (retryToken) cancelDownloadRetry(retryOf!, retryToken);
+      return;
+    }
     const url = fileApi.downloadUrl(ticket.ticketNo);
     const metadata: { attachmentRefId: string; retryOf?: string } = { attachmentRefId: String(file.attachmentRefId) };
     if (retryOf) metadata.retryOf = retryOf;
-    if (window.workforceDesktop) await window.workforceDesktop.download(url, metadata);
-    else await downloadFile(url);
+    if (window.workforceDesktop) {
+      if (bound) await window.workforceDesktop.download(url, metadata, context!);
+      else await window.workforceDesktop.download(url, metadata);
+    } else await downloadFile(url);
     launched = true;
-    if (retryOf) refreshDownloadRetry(retryOf);
+    if (bound && await currentContext() !== context) {
+      if (retryToken) cancelDownloadRetry(retryOf!, retryToken);
+      return;
+    }
+    if (retryOf) refreshDownloadRetry(retryOf, retryToken ?? undefined);
     remember(file); await refreshTransfers();
   } catch (cause) {
-    if (retryOf && !launched) cancelDownloadRetry(retryOf);
+    if (retryOf && !launched) cancelDownloadRetry(retryOf, retryToken ?? undefined);
+    if (bound && await currentContext() !== context) return;
     fail(cause, '下载失败');
   }
 }

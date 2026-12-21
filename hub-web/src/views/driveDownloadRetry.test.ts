@@ -116,3 +116,77 @@ it('主动再次下载同一附件不携带 retryOf，作为新任务提交且�
   expect(fileApi.createDownloadTicket).toHaveBeenCalledTimes(2);
   expect(download).toHaveBeenLastCalledWith('/api/employee/files/download/DL1', { attachmentRefId });
 });
+
+it('ReviewB1 同一用户退出重登后，旧登录时申请的票据不能在新登录中启动下载', async () => {
+  const real = await vi.importActual<typeof import('@/services/transfers')>('@/services/transfers');
+  const row = failedRow(); state.records.value = [row];
+  let context = 'login-A-1';
+  Object.assign(window.workforceDesktop!, {
+    cacheContext: async () => context, uploads: async () => [], downloads: async () => [row],
+  });
+  await real.refreshTransfers();
+  let release!: (ticket: any) => void;
+  const pending = new Promise<any>(resolve => { release = resolve; });
+  vi.mocked(fileApi.createDownloadTicket).mockImplementationOnce(() => pending);
+  const first = setup().transferAction(row, 'resume');
+  await vi.waitFor(() => expect(fileApi.createDownloadTicket).toHaveBeenCalledTimes(1));
+  context = 'login-A-2';
+  await real.refreshTransfers();
+  release({ ticketNo: 'DL1' });
+  await first;
+  expect(download).not.toHaveBeenCalled();
+  expect(isDownloadRetryPending(row.id)).toBe(false);
+});
+
+it('ReviewB1扩展 正常同会话重试在换票前绑定登录上下文并只派发一次', async () => {
+  const row = failedRow(); state.records.value = [row];
+  Object.assign(window.workforceDesktop!, { cacheContext: async () => 'login-A' });
+  vi.mocked(fileApi.createDownloadTicket).mockResolvedValue({ ticketNo: 'DL1' } as any);
+  await setup().transferAction(row, 'resume');
+  expect(download).toHaveBeenCalledTimes(1);
+  expect(download).toHaveBeenCalledWith('/api/employee/files/download/DL1', { attachmentRefId, retryOf: 'retry-task-1' }, 'login-A');
+  expect(isDownloadRetryPending(row.id)).toBe(true);
+});
+
+it('ReviewB1扩展 换票期间切换账号或退出未重登时旧票据不下载、不写偏好、不提示并释放自身占用', async () => {
+  const row = failedRow(); state.records.value = [row];
+  let context: string | null = 'login-A';
+  Object.assign(window.workforceDesktop!, { cacheContext: async () => context });
+  let release!: (ticket: any) => void;
+  vi.mocked(fileApi.createDownloadTicket).mockImplementationOnce(() => new Promise<any>(resolve => { release = resolve; }));
+  const first = setup().transferAction(row, 'resume');
+  await vi.waitFor(() => expect(fileApi.createDownloadTicket).toHaveBeenCalledTimes(1));
+  context = 'login-B';
+  release({ ticketNo: 'DL1' });
+  await first;
+  expect({ calls: download.mock.calls.length, locked: isDownloadRetryPending(row.id), stored: vi.mocked(localStorage.setItem).mock.calls.length, toasted: state.toastShow.mock.calls.length })
+    .toEqual({ calls: 0, locked: false, stored: 0, toasted: 0 });
+
+  vi.mocked(fileApi.createDownloadTicket).mockImplementationOnce(() => new Promise<any>(resolve => { release = resolve; }));
+  const second = setup().transferAction(row, 'resume');
+  await vi.waitFor(() => expect(fileApi.createDownloadTicket).toHaveBeenCalledTimes(2));
+  context = null;
+  release({ ticketNo: 'DL2' });
+  await second;
+  expect({ calls: download.mock.calls.length, locked: isDownloadRetryPending(row.id), stored: vi.mocked(localStorage.setItem).mock.calls.length, toasted: state.toastShow.mock.calls.length })
+    .toEqual({ calls: 0, locked: false, stored: 0, toasted: 0 });
+});
+
+it('ReviewB1扩展 换票期间登录失效后的旧错误不提示、不解除新登录重试占用', async () => {
+  const row = failedRow(); state.records.value = [row];
+  let context: string | null = 'login-A';
+  Object.assign(window.workforceDesktop!, { cacheContext: async () => context });
+  let rejectOld!: (reason: Error) => void;
+  vi.mocked(fileApi.createDownloadTicket).mockImplementationOnce(() => new Promise<any>((_, reject) => { rejectOld = reject; }));
+  const first = setup().transferAction(row, 'resume');
+  await vi.waitFor(() => expect(fileApi.createDownloadTicket).toHaveBeenCalledTimes(1));
+  context = 'login-B';
+  cancelDownloadRetry(row.id);
+  vi.mocked(fileApi.createDownloadTicket).mockResolvedValueOnce({ ticketNo: 'DL2' } as any);
+  await setup().transferAction(row, 'resume');
+  expect(isDownloadRetryPending(row.id)).toBe(true);
+  rejectOld(new Error('旧登录换票失败'));
+  await first;
+  expect({ calls: download.mock.calls.length, locked: isDownloadRetryPending(row.id), toasted: state.toastShow.mock.calls.length })
+    .toEqual({ calls: 1, locked: true, toasted: 0 });
+});

@@ -738,7 +738,7 @@ app.whenReady().then(async () => {
     return updateReminderConnectivity(await checkAccountConnectivity(cacheContext, offline === true, urgent === true));
   });
   reminderTimer = setInterval(checkReminders, 30000); reminderTimer.unref();
-  handle('desktop:download', async (event, rawUrl, metadata) => {
+  handle('desktop:download', async (event, rawUrl, metadata, context) => {
     const url = new URL(rawUrl, mainWindow.webContents.getURL());
     const origin = new URL(mainWindow.webContents.getURL()).origin;
     if (!['http:', 'https:'].includes(url.protocol) || url.origin !== origin) throw new Error('下载地址无效');
@@ -746,7 +746,7 @@ app.whenReady().then(async () => {
     const parsed = {};
     if (metadata && /^\d+$/.test(String(metadata.attachmentRefId))) parsed.attachmentRefId = String(metadata.attachmentRefId);
     if (metadata && typeof metadata.retryOf === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(metadata.retryOf)) parsed.retryOf = metadata.retryOf;
-    const scope = activeAccount?.scope;
+    const scope = context !== undefined ? requireCache(context) : activeAccount?.scope;
     const session = downloadSession;
     if (!scope) throw new Error('本地账号已切换，请重新加载');
     let claim;
@@ -754,7 +754,8 @@ app.whenReady().then(async () => {
       claim = acquireRetryClaim(scope, session, parsed.retryOf);
       try {
         await downloads.prepareRetry(scope, parsed.retryOf);
-        if (activeAccount?.scope !== scope || downloadSession !== session) throw new Error('本地账号已切换，请重新加载');
+        const currentScope = context !== undefined ? requireCache(context) : activeAccount?.scope;
+        if (currentScope !== scope || downloadSession !== session) throw new Error('本地账号已切换，请重新加载');
         if (retryClaims.get(claim.key) !== claim) throw new Error('下载启动已超时，请重试');
       } catch (error) {
         releaseRetryClaim(claim);
