@@ -536,7 +536,10 @@ app.whenReady().then(async () => {
       const reader = response.body.getReader(), chunks = []; let bytes = 0;
       while (true) { const item = await reader.read(); if (item.done) break; bytes += item.value.length; if (bytes > 15 * 1024 * 1024) { await reader.cancel(); throw new Error('媒体过大'); } chunks.push(item.value); }
       requireCache(context);
-      const entry = assets.put(scope, key, Buffer.concat(chunks), response.headers.get('content-type')?.split(';')[0]);
+      // 头像缩略图票可能直接返回原图，不让原图占用后续缩略图的缓存键。
+      const originalAvatar = /^avatar:\d+:THUMB$/.test(key) && response.headers.get('X-Workforce-Avatar-Variant') === 'ORIGINAL';
+      const cacheKey = originalAvatar ? key.slice(0, -':THUMB'.length) : key;
+      const entry = assets.put(scope, cacheKey, Buffer.concat(chunks), response.headers.get('content-type')?.split(';')[0]);
       return `data:${entry.mime};base64,${entry.base64}`;
     } catch { return !signal?.aborted && cacheContext === context && cached ? `data:${cached.mime};base64,${cached.base64}` : null; }
   }, { viewer: true });
