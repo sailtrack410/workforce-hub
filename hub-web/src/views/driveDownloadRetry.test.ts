@@ -31,14 +31,14 @@ let download: ReturnType<typeof vi.fn>;
 beforeEach(() => {
   vi.clearAllMocks();
   state.records.value = [];
-  cancelDownloadRetry('retry-task-1');
+  cancelDownloadRetry('retry-task-1'); cancelDownloadRetry('retry-task-2');
   download = vi.fn(async () => undefined);
   vi.stubGlobal('window', { location: { protocol: 'http:' }, workforceDesktop: { download } });
   vi.stubGlobal('document', { cookie: 'XSRF-TOKEN=fixture' });
   vi.stubGlobal('localStorage', { setItem: vi.fn() });
   vi.mocked(fileApi.downloadUrl).mockImplementation((ticketNo: string) => `/api/employee/files/download/${ticketNo}`);
 });
-afterEach(() => { cancelDownloadRetry('retry-task-1'); vi.useRealTimers(); vi.unstubAllGlobals(); });
+afterEach(() => { cancelDownloadRetry('retry-task-1'); cancelDownloadRetry('retry-task-2'); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 it('失败下载重试按任务身份传递 retryOf，连续双击只取票和启动一次', async () => {
   const row = failedRow(); state.records.value = [row];
@@ -138,6 +138,41 @@ it('ReviewB1 同一用户退出重登后，旧登录时申请的票据不能在�
   expect(isDownloadRetryPending(row.id)).toBe(false);
 });
 
+it('ReviewB2 首次换票超过 15 秒，同页面解除 busy，迟到成功不启动下载', async () => {
+  vi.useFakeTimers(); vi.setSystemTime(1000);
+  const row = failedRow(); state.records.value = [row];
+  let release!: (ticket: any) => void;
+  const pending = new Promise<any>(resolve => { release = resolve; });
+  vi.mocked(fileApi.createDownloadTicket).mockImplementationOnce(() => pending);
+  const view = setup();
+  const first = view.transferAction(row, 'resume');
+  await vi.advanceTimersByTimeAsync(1);
+  expect(fileApi.createDownloadTicket).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(16_200);
+  const busy = view.transferBusy.value.includes(row.id);
+  const locked = isDownloadRetryPending(row.id);
+  release({ ticketNo: 'DL1' });
+  await first;
+  expect({ busy, locked, dispatches: download.mock.calls.length }).toEqual({ busy: false, locked: false, dispatches: 0 });
+});
+
+it('ReviewB2 重新进入页面后新重试已取票，旧请求迟到失败不能解除新锁', async () => {
+  vi.useFakeTimers(); vi.setSystemTime(1000);
+  const row = failedRow(); state.records.value = [row];
+  let rejectOld!: (reason: Error) => void;
+  const pending = new Promise<any>((_, reject) => { rejectOld = reject; });
+  vi.mocked(fileApi.createDownloadTicket).mockImplementationOnce(() => pending)
+    .mockResolvedValueOnce({ ticketNo: 'DL2' } as any);
+  const first = setup().transferAction(row, 'resume');
+  await vi.advanceTimersByTimeAsync(16_200);
+  await setup().transferAction(row, 'resume');
+  expect(download).toHaveBeenCalledTimes(1);
+  expect(isDownloadRetryPending(row.id)).toBe(true);
+  rejectOld(new Error('已过期的一次取票失败'));
+  await first;
+  expect(isDownloadRetryPending(row.id)).toBe(true);
+});
+
 it('ReviewB1扩展 正常同会话重试在换票前绑定登录上下文并只派发一次', async () => {
   const row = failedRow(); state.records.value = [row];
   Object.assign(window.workforceDesktop!, { cacheContext: async () => 'login-A' });
@@ -189,4 +224,46 @@ it('ReviewB1扩展 换票期间登录失效后的旧错误不提示、不解除�
   await first;
   expect({ calls: download.mock.calls.length, locked: isDownloadRetryPending(row.id), toasted: state.toastShow.mock.calls.length })
     .toEqual({ calls: 1, locked: true, toasted: 0 });
+});
+
+it('ReviewB2扩展 换票超时给出中文提示且不阻塞其他失败任务重试', async () => {
+  vi.useFakeTimers(); vi.setSystemTime(1000);
+  const rowA = failedRow(); const rowB = { ...failedRow(), id: 'retry-task-2', fileName: 'other.txt' };
+  state.records.value = [rowA, rowB];
+  let release!: (ticket: any) => void;
+  vi.mocked(fileApi.createDownloadTicket).mockImplementationOnce(() => new Promise<any>(resolve => { release = resolve; }));
+  const view = setup();
+  const first = view.transferAction(rowA, 'resume');
+  await vi.advanceTimersByTimeAsync(1);
+  expect(fileApi.createDownloadTicket).toHaveBeenCalledTimes(1);
+  vi.mocked(fileApi.createDownloadTicket).mockResolvedValueOnce({ ticketNo: 'DL2' } as any);
+  await view.transferAction(rowB, 'resume');
+  expect(download).toHaveBeenCalledTimes(1);
+  expect(download).toHaveBeenLastCalledWith('/api/employee/files/download/DL2', { attachmentRefId, retryOf: 'retry-task-2' });
+  await vi.advanceTimersByTimeAsync(16_200);
+  expect(view.transferBusy.value.includes(rowA.id)).toBe(false);
+  expect(isDownloadRetryPending(rowA.id)).toBe(false);
+  expect(state.toastShow).toHaveBeenCalledWith('获取下载票据超时，请重试');
+  release({ ticketNo: 'DL1' });
+  await first;
+  expect(download).toHaveBeenCalledTimes(1);
+});
+
+it('ReviewB2扩展 超时后手动重试成功，旧票据迟到完成不重复下载也不改新锁', async () => {
+  vi.useFakeTimers(); vi.setSystemTime(1000);
+  const row = failedRow(); state.records.value = [row];
+  let release!: (ticket: any) => void;
+  vi.mocked(fileApi.createDownloadTicket).mockImplementationOnce(() => new Promise<any>(resolve => { release = resolve; }));
+  const first = setup().transferAction(row, 'resume');
+  await vi.advanceTimersByTimeAsync(16_200);
+  await first;
+  vi.mocked(fileApi.createDownloadTicket).mockResolvedValueOnce({ ticketNo: 'DL2' } as any);
+  await setup().transferAction(row, 'resume');
+  expect(download).toHaveBeenCalledTimes(1);
+  expect(download).toHaveBeenCalledWith('/api/employee/files/download/DL2', { attachmentRefId, retryOf: 'retry-task-1' });
+  expect(isDownloadRetryPending(row.id)).toBe(true);
+  release({ ticketNo: 'DL1' });
+  await Promise.resolve(); await Promise.resolve();
+  expect(download).toHaveBeenCalledTimes(1);
+  expect(isDownloadRetryPending(row.id)).toBe(true);
 });

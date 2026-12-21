@@ -22,6 +22,7 @@ const { message: toastMessage, show: showToast } = useToast();
 const { browser, currentFolderId, section, loading, error, load } = useDriveBrowser();
 const session = useSessionStore();
 const desktop = Boolean(window.workforceDesktop);
+const DOWNLOAD_TICKET_TIMEOUT_MS = 15_000;
 const keyword = ref('');
 const typeFilter = ref('all');
 const sort = ref('recent');
@@ -199,6 +200,26 @@ async function submitFolder() {
     showFolder.value = false; folderName.value = ''; await refresh();
   } catch (cause) { fail(cause, '创建失败'); } finally { saving.value = false; }
 }
+function requestDownloadTicket(attachmentRefId: EmployeeFileResponse['attachmentRefId']) {
+  return new Promise<Awaited<ReturnType<typeof fileApi.createDownloadTicket>>>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('获取下载票据超时，请重试'));
+    }, DOWNLOAD_TICKET_TIMEOUT_MS);
+    fileApi.createDownloadTicket(attachmentRefId, 'SINGLE').then(
+      ticket => {
+        if (settled) return;
+        settled = true; clearTimeout(timer); resolve(ticket);
+      },
+      error => {
+        if (settled) return;
+        settled = true; clearTimeout(timer); reject(error);
+      },
+    );
+  });
+}
 async function download(file: EmployeeFileResponse, retryOf?: string) {
   menu.value = null;
   const bound = typeof window.workforceDesktop?.cacheContext === 'function';
@@ -208,7 +229,7 @@ async function download(file: EmployeeFileResponse, retryOf?: string) {
   if (retryOf && !retryToken) return;
   let launched = false;
   try {
-    const ticket = await fileApi.createDownloadTicket(file.attachmentRefId, 'SINGLE');
+    const ticket = await requestDownloadTicket(file.attachmentRefId);
     if (bound && await currentContext() !== context) {
       if (retryToken) cancelDownloadRetry(retryOf!, retryToken);
       return;
