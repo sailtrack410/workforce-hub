@@ -202,7 +202,7 @@ async function submitFolder() {
 async function download(file: EmployeeFileResponse) {
   menu.value = null;
   try {
-    const ticket = await fileApi.createDownloadTicket(file.attachmentRefId, 'ATTACHMENT');
+    const ticket = await fileApi.createDownloadTicket(file.attachmentRefId, 'SINGLE');
     const url = fileApi.downloadUrl(ticket.ticketNo);
     if (window.workforceDesktop) await window.workforceDesktop.download(url, { attachmentRefId: String(file.attachmentRefId) });
     else await downloadFile(url);
