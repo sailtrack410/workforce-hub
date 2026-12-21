@@ -815,6 +815,52 @@ test('失败任务退出切换其他账号再返回原账号仍可重试，迟�
   } finally { r.cleanup(); }
 });
 
+test('ReviewB3 受理的批量下载超过等待表容量后，首个请求仍应保留可重试的附件标识', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const firstURL = '/api/employee/files/download/DL401';
+    await r.invoke('desktop:download', firstURL, { attachmentRefId: '401' });
+    r.advanceBy(1);
+    for (let n = 0; n < 201; n++) {
+      try { await r.invoke('desktop:download', '/api/employee/files/download/DL' + (500 + n), { attachmentRefId: String(500 + n) }); }
+      catch (e) { assert.match(e.message, /等候|等待|稍后|任务过多|繁忙|上限/); break; }
+    }
+    const first = downloadItem(firstURL, 'first.txt');
+    r.session.emit('will-download', {}, first);
+    first.emit('done', {}, 'interrupted');
+    const [row] = r.invoke('downloads:list', ctx);
+    assert.deepEqual({ status: row?.status, ref: row?.attachmentRefId }, { status: 'failed', ref: '401' });
+  } finally { r.cleanup(); }
+});
+
+test('ReviewB3 旧重试超时后等待表发生裁剪，迟到事件不得转成一次主动下载', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const url = '/api/employee/files/download/DL402';
+    const retry = '/api/employee/files/download/DL403';
+    const first = downloadItem(url, 'retry.txt');
+    await r.invoke('desktop:download', url, { attachmentRefId: '402' });
+    r.session.emit('will-download', {}, first);
+    first.emit('done', {}, 'interrupted');
+    const [failed] = r.invoke('downloads:list', ctx);
+    await r.invoke('desktop:download', retry, { attachmentRefId: '402', retryOf: failed.id });
+    r.advanceBy(15_001, true);
+    for (let n = 0; n < 201; n++) {
+      try { await r.invoke('desktop:download', '/api/employee/files/download/DL' + (500 + n), { attachmentRefId: String(500 + n) }); }
+      catch (e) { assert.match(e.message, /等候|等待|稍后|任务过多|繁忙|上限/); break; }
+    }
+    const late = downloadItem(retry, 'retry.txt');
+    r.session.emit('will-download', {}, late);
+    if (!late.cancelled) late.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: late.cancelled, assigned: !!late.target, statuses: r.invoke('downloads:list', ctx).map(x => x.status).sort() },
+      { cancelled: true, assigned: false, statuses: ['failed'] });
+  } finally { r.cleanup(); }
+});
+
 test('桌面下载 IPC 按登录上下文受理，旧上下文拒绝且合法无上下文入口仍兼容', async () => {
   const r = await runtime();
   try {
@@ -839,5 +885,32 @@ test('桌面下载 IPC 按登录上下文受理，旧上下文拒绝且合法无
     const legacy = downloadItem(legacyUrl, 'legacy.txt');
     r.session.emit('will-download', {}, legacy); legacy.emit('done', {}, 'completed');
     assert.deepEqual(r.invoke('downloads:list', ctxB).map(row => [row.fileName, row.status]).sort(), [['first.txt', 'done'], ['legacy.txt', 'done']]);
+  } finally { r.cleanup(); }
+});
+
+test('待关联队列达到容量上限时派发前限流，消费后释放容量并保留映射', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const urls = [];
+    for (let i = 0; i < 200; ++i) {
+      const url = '/api/employee/files/download/Q' + i;
+      urls.push(url);
+      await r.invoke('desktop:download', url, { attachmentRefId: String(600 + i) });
+    }
+    assert.equal(r.downloads.length, 200);
+    await assert.rejects(r.invoke('desktop:download', '/api/employee/files/download/Q-overflow', { attachmentRefId: '999' }), /下载等待任务过多，请稍后重试/);
+    assert.equal(r.downloads.length, 200);
+    const first = downloadItem(urls[0], 'q0.txt');
+    r.session.emit('will-download', {}, first); first.emit('done', {}, 'completed');
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.fileName, row.status, row.attachmentRefId]), [['q0.txt', 'done', '600']]);
+    const nextUrl = '/api/employee/files/download/Q-next';
+    await r.invoke('desktop:download', nextUrl, { attachmentRefId: '700' });
+    assert.equal(r.downloads.length, 201);
+    const next = downloadItem(nextUrl, 'next.txt');
+    r.session.emit('will-download', {}, next); next.emit('done', {}, 'completed');
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.fileName, row.attachmentRefId]).sort(), [['next.txt', '700'], ['q0.txt', '600']]);
   } finally { r.cleanup(); }
 });

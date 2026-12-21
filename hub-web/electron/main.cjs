@@ -71,20 +71,17 @@ function closeImageViewer(destroy = true) {
 }
 
 function prunePendingDownloads(now = Date.now()) {
-  const entries = [];
   for (const [url, queue] of pendingDownloads) {
     const kept = queue.filter(entry => now - entry.createdAt < PENDING_DOWNLOAD_TTL_MS);
     if (kept.length) pendingDownloads.set(url, kept); else pendingDownloads.delete(url);
-    entries.push(...kept);
   }
-  if (entries.length <= MAX_PENDING_DOWNLOADS) return;
-  entries.sort((a, b) => a.createdAt - b.createdAt);
-  const drop = new Set(entries.slice(0, entries.length - MAX_PENDING_DOWNLOADS));
-  for (const entry of drop) releaseRetryClaim(entry.claim);
-  for (const [url, queue] of pendingDownloads) {
-    const kept = queue.filter(entry => !drop.has(entry));
-    if (kept.length) pendingDownloads.set(url, kept); else pendingDownloads.delete(url);
-  }
+}
+
+function ensurePendingDownloadCapacity() {
+  prunePendingDownloads();
+  let count = 0;
+  for (const queue of pendingDownloads.values()) count += queue.length;
+  if (count >= MAX_PENDING_DOWNLOADS) throw new Error('下载等待任务过多，请稍后重试');
 }
 
 function releaseRetryClaim(claim) {
@@ -114,7 +111,7 @@ function acquireRetryClaim(scope, session, retryOf) {
 }
 
 function queuePendingDownload(url, metadata, claim = null) {
-  prunePendingDownloads();
+  ensurePendingDownloadCapacity();
   const queue = pendingDownloads.get(url) || [];
   const pending = { scope: activeAccount?.scope, session: downloadSession, metadata, createdAt: Date.now(), expired: false, claim };
   queue.push(pending);
@@ -357,7 +354,8 @@ async function createWindow() {
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     const target = new URL(url);
     if (target.origin === new URL(mainWindow.webContents.getURL()).origin && /\/api\/employee\/(files|im\/attachments|workflow\/attachments)\/download\//.test(target.pathname)) {
-      queuePendingDownload(target.href, {});
+      try { queuePendingDownload(target.href, {}); }
+      catch { return { action: 'deny' }; }
       mainWindow.webContents.downloadURL(target.href, { headers: { 'X-Workforce-Client': 'desktop' } });
       return { action: 'deny' };
     }
@@ -751,6 +749,7 @@ app.whenReady().then(async () => {
     if (!scope) throw new Error('本地账号已切换，请重新加载');
     let claim;
     if (parsed.retryOf) {
+      ensurePendingDownloadCapacity();
       claim = acquireRetryClaim(scope, session, parsed.retryOf);
       try {
         await downloads.prepareRetry(scope, parsed.retryOf);
@@ -762,7 +761,12 @@ app.whenReady().then(async () => {
         throw error;
       }
     }
-    const pending = queuePendingDownload(url.href, parsed, claim);
+    let pending;
+    try { pending = queuePendingDownload(url.href, parsed, claim); }
+    catch (error) {
+      releaseRetryClaim(claim);
+      throw error;
+    }
     try { event.sender.downloadURL(url.href, { headers: { 'X-Workforce-Client': 'desktop' } }); }
     catch (error) {
       removePendingDownload(url.href, pending);
