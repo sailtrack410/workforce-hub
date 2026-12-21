@@ -80,7 +80,7 @@ async function uploadAvatar(event: Event) {
 }
 
 onMounted(() => {
-  if (!session.profile) void session.loadOrgProfile();
+  if (!session.profile) void session.ensureOrgProfile();
 });
 
 const displayName = computed(() => session.displayName || '同事');

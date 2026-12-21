@@ -1764,7 +1764,7 @@ watch(() => session.initialized, async (ready, _, onCleanup) => {
   const activeBeforeLoad = im.activeConversationId;
   let cancelled = false;
   onCleanup(() => { cancelled = true; });
-  void session.loadOrgProfile().catch(() => undefined);
+  void session.ensureOrgProfile().catch(() => undefined);
   if (openingTarget) {
     listLoading.value = false;
     await openPrivateConversation(openingTarget);

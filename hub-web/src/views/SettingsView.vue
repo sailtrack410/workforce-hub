@@ -112,7 +112,7 @@ const SECTIONS = [
 
 onMounted(() => {
   /* 隐私模式不阻断 */
-  if (!session.profile) void session.loadOrgProfile();
+  if (!session.profile) void session.ensureOrgProfile();
   void refreshOperations();
   void refreshStorage();
   void refreshUploads();

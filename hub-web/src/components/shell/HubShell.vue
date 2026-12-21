@@ -37,6 +37,7 @@ let stopConnectivityWatch: (() => void) | undefined;
 let connectivityRunning = false;
 let connectivityStopped = false;
 let applyingConnectivity = false;
+let verifiedOfflineUser: typeof session.user = null;
 let queuedConnectivity: { offline: boolean; urgent: boolean } | undefined;
 const desktopNotifications = useDesktopNotifications();
 const socket = useImSocket({
@@ -174,10 +175,15 @@ async function runConnectivityChecks() {
         return;
       }
       // 浏览器事件和业务响应只是核验线索；/auth/me 才能认可在线身份。
+      const reconnected = !result.offline && verifiedOfflineUser === user;
+      verifiedOfflineUser = result.offline ? user : null;
       applyingConnectivity = true;
       localStatus.offline = result.offline;
       applyingConnectivity = false;
-      if (!result.offline) void syncPending().catch(() => undefined);
+      if (!result.offline) {
+        void session.ensureOrgProfile(reconnected);
+        void syncPending().catch(() => undefined);
+      }
     }
   } finally { connectivityRunning = false; }
 }
@@ -217,7 +223,7 @@ onMounted(async () => {
     else void router.push(path);
   });
   void desktopNotifications.poll();
-  void session.loadOrgProfile();
+  void session.ensureOrgProfile();
   void im.ensureConversationsLoaded().catch(() => undefined);
   notificationApi.unreadCount().then((payload) => { notificationUnread.value = payload?.unreadCount ?? 0; }).catch(() => undefined);
   // 通知未读数轮询（30s），进入通知页后由页面自行刷新

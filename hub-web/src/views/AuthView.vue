@@ -80,7 +80,7 @@ async function submitLogin() {
     if (result.requiresEmailCode || result.requiresEmailBinding) {
       loginChallenge.value = result.requiresEmailBinding ? 'bind' : 'verify'; maskedEmail.value = result.maskedEmail || ''; loginState.value = 'idle'; return;
     }
-    void session.loadOrgProfile().catch(() => undefined);
+    void session.ensureOrgProfile().catch(() => undefined);
     loginState.value = 'success';
     loginTimer = window.setTimeout(() => void router.replace('/messages'), 280);
   } catch (error) {

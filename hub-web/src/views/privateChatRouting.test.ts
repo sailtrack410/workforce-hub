@@ -16,7 +16,7 @@ const fixture = vi.hoisted(() => ({
     initialized: true,
     isAuthenticated: true,
     contacts: [] as any[],
-    loadOrgProfile: vi.fn(async () => undefined),
+    ensureOrgProfile: vi.fn(async () => undefined), loadOrgProfile: vi.fn(async () => undefined),
     displayName: 'self',
   },
   im: null as any,

@@ -72,7 +72,7 @@ function setupView(pathId = '101') {
   fixture.session = reactive({
     user: { userId: '1', loginName: 'p1.jia', displayName: '测试甲' },
     profile: null, initialized: false, isAuthenticated: true, contacts: [], displayName: '测试甲',
-    loadOrgProfile: vi.fn(async () => undefined), logout: vi.fn(), clearLocalSession: vi.fn(),
+    ensureOrgProfile: vi.fn(async () => undefined), loadOrgProfile: vi.fn(async () => undefined), logout: vi.fn(), clearLocalSession: vi.fn(),
   });
   fixture.im = reactive({
     conversations: [

@@ -2,10 +2,11 @@
 /**
  * 通讯录：左侧分类（全部同事/我的上级/我的下属/常用联系人）+ 右侧成员列表与详情弹层。
  */
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { Search } from 'lucide-vue-next';
 import { useRouter } from 'vue-router';
 import { contactsApi, orgApi } from '@/api';
+import { useSessionStore } from '@/stores/session';
 import type { OrgUserSummaryResponse } from '@/api/types';
 import { useToast } from '@/composables/useToast';
 import HubAvatar from '@/components/base/HubAvatar.vue';
@@ -15,6 +16,7 @@ import HubEmpty from '@/components/base/HubEmpty.vue';
 import HubToast from '@/components/base/HubToast.vue';
 
 const router = useRouter();
+const session = useSessionStore();
 const { message: toastMessage, show: showToast } = useToast();
 
 const keyword = ref('');
@@ -25,6 +27,8 @@ const subordinates = ref<OrgUserSummaryResponse[]>([]);
 const friends = ref<OrgUserSummaryResponse[]>([]);
 const loading = ref(true);
 const loadFailed = ref(false);
+let active = true;
+let loadSeq = 0;
 
 const categories = [
   { key: 'all', label: '全部同事' },
@@ -34,18 +38,26 @@ const categories = [
 ] as const;
 
 async function load() {
+  const seq = ++loadSeq;
   loading.value = true;
   loadFailed.value = false;
+  const user = session.user;
   const [colleaguesRes, managerRes, subordinatesRes, friendsRes] = await Promise.allSettled([
     orgApi.colleagues(),
     orgApi.manager(),
     orgApi.subordinates(),
     fetchFriends(),
   ]);
+  if (!active || seq !== loadSeq) return;
   colleagues.value = colleaguesRes.status === 'fulfilled' ? colleaguesRes.value : [];
   manager.value = managerRes.status === 'fulfilled' ? managerRes.value : null;
   subordinates.value = subordinatesRes.status === 'fulfilled' ? subordinatesRes.value : [];
   friends.value = friendsRes.status === 'fulfilled' ? friendsRes.value : [];
+  if (user && session.user === user) {
+    if (colleaguesRes.status === 'fulfilled') session.colleagues = colleaguesRes.value;
+    if (managerRes.status === 'fulfilled') session.manager = managerRes.value;
+    if (subordinatesRes.status === 'fulfilled') session.subordinates = subordinatesRes.value;
+  }
   loadFailed.value = colleaguesRes.status === 'rejected';
   if (loadFailed.value) showToast('通讯录加载失败，请稍后重试');
   loading.value = false;
@@ -58,6 +70,7 @@ async function fetchFriends() {
   }
 }
 onMounted(load);
+onBeforeUnmount(() => { active = false; loadSeq += 1; });
 
 const members = computed(() => {
   const base = category.value === 'all' ? colleagues.value
