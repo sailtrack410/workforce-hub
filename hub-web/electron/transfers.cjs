@@ -28,7 +28,7 @@ class Transfers {
     this.save(scope, id, { ...entry.metadata, status });
     if (status === 'done') {
       fs.rmSync(file + '.bin', { force: true });
-      for (const old of this.list(scope).filter(item => item.status === 'done').slice(100)) fs.rmSync(this.file(scope, old.id) + '.json', { force: true });
+      for (const old of this.list(scope).filter(item => item.direction !== 'download' && item.status === 'done').slice(100)) fs.rmSync(this.file(scope, old.id) + '.json', { force: true });
     }
   }
   discard(scope, id) { const file = this.file(scope, id); for (const suffix of ['.bin', '.json']) fs.rmSync(file + suffix, { force: true }); }

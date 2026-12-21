@@ -59,6 +59,26 @@ test('历史记录缺少重试字段仍能按任务身份归并，跨账号不�
   assert.deepEqual(new Downloads(store).list('b'), []);
   assert.equal(new Downloads(store).list('a')[0].status, 'done');
 }));
+test('Review03 已有 100 条较新的完成记录时，刚重试成功的旧任务仍应能打开并在重启后可见', async () => fixture(async (downloads, store) => {
+  const id = 'early-failure';
+  const row = { id, direction: 'download', attachmentRefId: '803', fileName: 'history.txt', status: 'failed', createdAt: 1, fileSize: 100 };
+  store.save('a', id, row);
+  for (let i = 0; i < 100; ++i) {
+    const other = 'later-' + i;
+    store.save('a', other, { ...row, id: other, attachmentRefId: String(900 + i), createdAt: 10 + i, status: 'done', fileName: other + '.txt' });
+  }
+  await downloads.prepareRetry('a', id);
+  const next = item('history.txt', '/downloads/history.txt');
+  downloads.attach('a', next, { attachmentRefId: row.attachmentRefId, retryOf: id });
+  next.emit('done', {}, 'completed');
+  const restarted = new Downloads(store);
+  const current = downloads.list('a').filter(x => x.id === id);
+  const persisted = restarted.list('a').filter(x => x.id === id);
+  assert.deepEqual([current.length, persisted.length], [1, 1]);
+  assert.equal(restarted.completed('a', id), '/downloads/history.txt');
+  assert.equal(restarted.list('a').filter(x => x.status === 'done').length, 100);
+}));
+
 test('主动再次下载同一附件保持独立记录，重试不干扰其他下载和上传任务', () => fixture((downloads, store) => {
   store.stage('a', 'upload-1', [1, 2, 3], { fileName: '上传.txt', ownerType: 'PERSONAL_FILE' });
   const first = item(); const firstId = downloads.attach('a', first, { attachmentRefId: '1' });
@@ -72,4 +92,31 @@ test('主动再次下载同一附件保持独立记录，重试不干扰其他�
   assert.notEqual(independentId, firstId); independent.emit('done', {}, 'completed');
   assert.deepEqual(downloads.list('a').map(row => row.id).sort(), [firstId, otherId, independentId].sort());
   assert.equal(store.list('a').find(row => row.id === 'upload-1').status, 'pending');
+}));
+
+test('完成记录按最近完成保留 100 条，兼容旧字段且上传清理不影响下载历史', async () => fixture(async (downloads, store) => {
+  for (let i = 0; i < 99; ++i) {
+    const id = 'legacy-' + i;
+    store.save('a', id, { id, direction: 'download', fileName: id + '.txt', status: 'done', createdAt: 10 + i, fileSize: 100 });
+  }
+  for (const id of ['retry-a', 'retry-b']) {
+    store.save('a', id, { id, direction: 'download', fileName: id + '.txt', attachmentRefId: '1', status: 'failed', createdAt: 1, fileSize: 100 });
+    await downloads.prepareRetry('a', id);
+    const next = item(id + '.txt', '/downloads/' + id + '.txt');
+    downloads.attach('a', next, { attachmentRefId: '1', retryOf: id });
+    next.emit('done', {}, 'completed');
+  }
+  const restarted = new Downloads(store);
+  const done = restarted.list('a').filter(row => row.status === 'done');
+  assert.equal(done.length, 100);
+  assert.ok(done.some(row => row.id === 'retry-a') && done.some(row => row.id === 'retry-b'));
+  assert.equal(restarted.completed('a', 'retry-a'), '/downloads/retry-a.txt');
+  assert.equal(restarted.completed('a', 'retry-b'), '/downloads/retry-b.txt');
+  for (let i = 0; i < 102; ++i) {
+    const id = 'upload-' + i;
+    store.stage('a', id, [1, 2, 3], { fileName: id + '.txt', ownerType: 'PERSONAL_FILE' });
+    store.status('a', id, 'done');
+  }
+  assert.equal(new Downloads(store).list('a').filter(row => row.status === 'done').length, 100);
+  assert.equal(store.list('a').filter(row => row.direction !== 'download' && row.status === 'done').length, 100);
 }));

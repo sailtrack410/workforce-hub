@@ -12,6 +12,7 @@ export interface TransferRecord extends UploadRecord {
   error?: string;
   attachmentRefId?: string;
   retryCount?: number;
+  completedAt?: number;
   savePath?: string;
 }
 export const transferRecords = ref<TransferRecord[]>([]);

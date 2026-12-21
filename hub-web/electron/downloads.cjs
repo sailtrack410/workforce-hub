@@ -34,6 +34,7 @@ class Downloads {
         retryCount: (Number.isInteger(existing.retryCount) ? existing.retryCount : 0) + 1,
       };
       delete record.error;
+      delete record.completedAt;
     }
     const entry = { scope, item, record, savedAt: 0, ended: false, retired: false };
     entry.done = new Promise(resolve => { entry.resolveDone = resolve; });
@@ -54,10 +55,14 @@ class Downloads {
         record.received = item.getReceivedBytes();
         record.savePath = item.getSavePath?.() ?? record.savePath;
         record.status = finalStatus;
+        if (finalStatus === 'done') record.completedAt = Date.now(); else delete record.completedAt;
         save();
       }
       this.active.delete(id);
-      for (const old of this.store.list(scope).filter(row => row.direction === 'download' && row.status === 'done').slice(100)) this.store.discard(scope, old.id);
+      const doneTime = row => Number(row.completedAt ?? row.updatedAt ?? row.createdAt ?? 0) || 0;
+      const completed = this.store.list(scope).filter(row => row.direction === 'download' && row.status === 'done')
+        .sort((a, b) => (doneTime(b) - doneTime(a)) || String(b.id).localeCompare(String(a.id)));
+      for (const old of completed.slice(100)) this.store.discard(scope, old.id);
     });
     return id;
   }
