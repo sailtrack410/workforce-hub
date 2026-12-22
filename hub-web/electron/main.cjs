@@ -44,12 +44,11 @@ let transfers;
 let downloads;
 let downloadSession = 0;
 const pendingDownloads = new Map();
-const expiredDownloads = new Map();
 const retryClaims = new Map();
 const PENDING_DOWNLOAD_TTL_MS = 10 * 60_000;
 const MAX_PENDING_DOWNLOADS = 200;
-const MAX_EXPIRED_DOWNLOADS = 200;
 const RETRY_START_TIMEOUT_MS = 15_000;
+const DOWNLOAD_DISPATCH_MARKER = '__wf_dispatch';
 let reminderTimer;
 let remindersOffline = false;
 const notifications = new Map();
@@ -72,28 +71,36 @@ function closeImageViewer(destroy = true) {
   if (destroy && viewer && !viewer.isDestroyed()) viewer.destroy();
 }
 
-function rememberExpiredDownload(url) {
-  expiredDownloads.delete(url);
-  expiredDownloads.set(url, true);
-  if (expiredDownloads.size > MAX_EXPIRED_DOWNLOADS) expiredDownloads.delete(expiredDownloads.keys().next().value);
+function createDispatchUrl(url, token) {
+  const href = new URL(url).href;
+  const marker = `${DOWNLOAD_DISPATCH_MARKER}=${token}`;
+  return href.includes('#') ? `${href}&${marker}` : `${href}#${marker}`;
+}
+
+function extractDispatchToken(item) {
+  const candidates = [...(item.getURLChain?.() || []), item.getURL?.()].filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      const hash = new URL(candidate).hash;
+      if (!hash) continue;
+      const values = new URLSearchParams(hash.slice(1)).getAll(DOWNLOAD_DISPATCH_MARKER);
+      if (values.length) return values[values.length - 1] || '';
+    } catch {
+      // 忽略无法解析的链项，继续检查其余链项
+    }
+  }
+  return null;
 }
 
 function prunePendingDownloads(now = Date.now()) {
-  for (const [url, queue] of pendingDownloads) {
-    const kept = [];
-    for (const entry of queue) {
-      if (now - entry.createdAt < PENDING_DOWNLOAD_TTL_MS) kept.push(entry);
-      else rememberExpiredDownload(url);
-    }
-    if (kept.length) pendingDownloads.set(url, kept); else pendingDownloads.delete(url);
+  for (const [token, entry] of pendingDownloads) {
+    if (now - entry.createdAt >= PENDING_DOWNLOAD_TTL_MS) pendingDownloads.delete(token);
   }
 }
 
 function ensurePendingDownloadCapacity() {
   prunePendingDownloads();
-  let count = 0;
-  for (const queue of pendingDownloads.values()) count += queue.length;
-  if (count >= MAX_PENDING_DOWNLOADS) throw new Error('下载等待任务过多，请稍后重试');
+  if (pendingDownloads.size >= MAX_PENDING_DOWNLOADS) throw new Error('下载等待任务过多，请稍后重试');
 }
 
 function releaseRetryClaim(claim) {
@@ -116,8 +123,7 @@ function acquireRetryClaim(scope, session, retryOf) {
     if (retryClaims.get(key) !== claim) return;
     if (claim.pending) {
       claim.pending.expired = true;
-      removePendingDownload(claim.pending.url, claim.pending);
-      rememberExpiredDownload(claim.pending.url);
+      removePendingDownload(claim.pending);
       try {
         downloads?.markRetryTimeout(claim.scope, claim.retryOf);
       } catch {
@@ -133,21 +139,24 @@ function acquireRetryClaim(scope, session, retryOf) {
 
 function queuePendingDownload(url, metadata, claim = null) {
   ensurePendingDownloadCapacity();
-  const queue = pendingDownloads.get(url) || [];
-  const pending = { url, scope: activeAccount?.scope, session: downloadSession, metadata, createdAt: Date.now(), expired: false, claim };
-  queue.push(pending);
-  pendingDownloads.set(url, queue);
+  const token = randomUUID();
+  const pending = {
+    token,
+    url: createDispatchUrl(url, token),
+    scope: activeAccount?.scope,
+    session: downloadSession,
+    metadata,
+    createdAt: Date.now(),
+    expired: false,
+    claim,
+  };
+  pendingDownloads.set(token, pending);
   if (claim) { claim.pending = pending; claim.started = true; }
   return pending;
 }
 
-function removePendingDownload(url, pending) {
-  if (!pending) return;
-  const queue = pendingDownloads.get(url);
-  if (!queue) return;
-  const index = queue.indexOf(pending);
-  if (index >= 0) queue.splice(index, 1);
-  if (!queue.length) pendingDownloads.delete(url);
+function removePendingDownload(pending) {
+  if (pending) pendingDownloads.delete(pending.token);
 }
 
 function clearAccountResources() {
@@ -375,9 +384,11 @@ async function createWindow() {
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     const target = new URL(url);
     if (target.origin === new URL(mainWindow.webContents.getURL()).origin && /\/api\/employee\/(files|im\/attachments|workflow\/attachments)\/download\//.test(target.pathname)) {
-      try { queuePendingDownload(target.href, {}); }
+      let pending;
+      try { pending = queuePendingDownload(target.href, {}); }
       catch { return { action: 'deny' }; }
-      mainWindow.webContents.downloadURL(target.href, { headers: { 'X-Workforce-Client': 'desktop' } });
+      try { mainWindow.webContents.downloadURL(pending.url, { headers: { 'X-Workforce-Client': 'desktop' } }); }
+      catch { removePendingDownload(pending); return { action: 'deny' }; }
       return { action: 'deny' };
     }
     void shell.openExternal(url);
@@ -672,20 +683,20 @@ app.whenReady().then(async () => {
   session.on('will-download', (_event, item) => {
     try {
       prunePendingDownloads();
-      const url = item.getURLChain()[0] || item.getURL();
-      const queue = pendingDownloads.get(url);
-      const pending = queue?.shift();
-      if (!queue?.length) pendingDownloads.delete(url);
-      if (pending) {
-        releaseRetryClaim(pending.claim);
-        if (pending.expired || pending.session !== downloadSession || pending.scope !== activeAccount?.scope) {
-          if (pending.expired) rememberExpiredDownload(url);
+      const token = extractDispatchToken(item);
+      let pending;
+      if (token !== null) {
+        pending = token ? pendingDownloads.get(token) : undefined;
+        if (!pending) {
           item.cancel();
           return;
         }
-      } else if (expiredDownloads.has(url)) {
-        item.cancel();
-        return;
+        pendingDownloads.delete(token);
+        releaseRetryClaim(pending.claim);
+        if (pending.expired || pending.session !== downloadSession || pending.scope !== activeAccount?.scope) {
+          item.cancel();
+          return;
+        }
       }
       const target = downloadPath(preferences.get().downloadDirectory, item.getFilename(), downloadPaths);
       const owner = {};
@@ -796,9 +807,9 @@ app.whenReady().then(async () => {
       releaseRetryClaim(claim);
       throw error;
     }
-    try { event.sender.downloadURL(url.href, { headers: { 'X-Workforce-Client': 'desktop' } }); }
+    try { event.sender.downloadURL(pending.url, { headers: { 'X-Workforce-Client': 'desktop' } }); }
     catch (error) {
-      removePendingDownload(url.href, pending);
+      removePendingDownload(pending);
       releaseRetryClaim(claim);
       throw error;
     }
