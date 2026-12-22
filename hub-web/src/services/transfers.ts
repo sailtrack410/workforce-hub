@@ -77,9 +77,19 @@ export function cancelDownloadRetry(id: string, token?: symbol) {
   downloadRetryOwners.delete(id);
   if (id in downloadRetryPending.value) updateDownloadRetry(id, null);
 }
-async function transferScope() {
+async function readTransferContext(): Promise<{ context: string | null; failed: boolean }> {
+  if (typeof window === 'undefined' || typeof window.workforceDesktop?.cacheContext !== 'function') return { context: null, failed: false };
+  try {
+    return { context: await window.workforceDesktop!.cacheContext!() ?? null, failed: false };
+  } catch {
+    return { context: null, failed: true };
+  }
+}
+async function transferScope(skipTransientFailure = false) {
   const attempt = ++scopeAttempt;
-  const context = await currentContext();
+  const result = await readTransferContext();
+  if (result.failed && skipTransientFailure) return null;
+  const context = result.failed ? null : result.context;
   const key = context ?? String(useSessionStore().user?.userId ?? '');
   if (account !== key) {
     if (attempt < accountAttempt) return null;
@@ -96,7 +106,7 @@ async function transferScope() {
 export async function refreshTransfers() {
   const order = ++refreshOrder;
   const ownersAtStart = new Map(downloadRetryOwners);
-  const context = await transferScope();
+  const context = await transferScope(true);
   if (!context) return;
   const version = accountVersion;
   const [saved, downloads] = await Promise.all([window.workforceDesktop!.uploads(context), window.workforceDesktop?.downloads?.(context) ?? []]);
