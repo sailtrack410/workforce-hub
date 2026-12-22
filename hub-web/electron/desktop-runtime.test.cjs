@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
+const { Transfers } = require('./transfers.cjs');
 
 async function runtime({ fakeTimers = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workforce-runtime-'));
@@ -1307,5 +1308,302 @@ test('ReviewE10 恰好 200 条过期标记内，迟到事件仍被丢弃', async
     if (!late.cancelled) late.emit('done', {}, 'completed');
     assert.deepEqual({ cancelled: late.cancelled, target: late.target }, { cancelled: true, target: undefined });
     assert.deepEqual(r.invoke('downloads:list', ctx), []);
+  } finally { r.cleanup(); }
+});
+
+test('ReviewF1 重试受理后等待原生任务超时，真实列表回写启动超时错误并允许手动重试成功', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const firstUrl = '/api/employee/files/download/DL701';
+    const retryUrl = '/api/employee/files/download/DL702';
+    const manualUrl = '/api/employee/files/download/DL703';
+    const first = downloadItem(firstUrl, 'timeout-feedback.txt');
+    await r.invoke('desktop:download', firstUrl, { attachmentRefId: '701' });
+    r.session.emit('will-download', {}, first);
+    first.emit('updated', {}, 'interrupted');
+    const [failed] = r.invoke('downloads:list', ctx);
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.error, undefined);
+    await r.invoke('desktop:download', retryUrl, { attachmentRefId: '701', retryOf: failed.id });
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.id, row.status]), [[failed.id, 'starting']]);
+    const dispatched = r.downloads.length;
+    assert.equal(dispatched, 2);
+    r.advanceBy(10_000);
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.id, row.status, row.error ?? null]), [[failed.id, 'starting', null]]);
+    r.advanceBy(4_999);
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.id, row.status, row.error ?? null]), [[failed.id, 'starting', null]]);
+    r.advanceBy(1, true);
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.id, row.status, row.error ?? null, row.retryCount ?? 0]), [
+      [failed.id, 'failed', '下载启动超时，请重试', 0],
+    ]);
+    assert.equal(r.downloads.length, dispatched);
+    r.advanceBy(30_000, true);
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.id, row.status, row.error ?? null]), [
+      [failed.id, 'failed', '下载启动超时，请重试'],
+    ]);
+    assert.equal(r.downloads.length, dispatched);
+    await r.invoke('desktop:download', manualUrl, { attachmentRefId: '701', retryOf: failed.id });
+    assert.equal(r.downloads.length, dispatched + 1);
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.id, row.status, row.error ?? null]), [[failed.id, 'starting', null]]);
+    const manual = downloadItem(manualUrl, 'timeout-feedback.txt');
+    r.session.emit('will-download', {}, manual);
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.id, row.status, row.error ?? null, row.retryCount ?? 0]), [
+      [failed.id, 'pending', null, 1],
+    ]);
+    manual.emit('done', {}, 'completed');
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.id, row.status, row.error ?? null, row.retryCount ?? 0, row.savePath]), [
+      [failed.id, 'done', null, 1, manual.target],
+    ]);
+  } finally { r.cleanup(); }
+});
+
+test('ReviewF2 正常启动与同 ID 重试成功不残留超时错误，旧任务回调不覆盖结果', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const normalUrl = '/api/employee/files/download/DL711';
+    const normal = downloadItem(normalUrl, 'normal-start.txt');
+    await r.invoke('desktop:download', normalUrl, { attachmentRefId: '711' });
+    r.session.emit('will-download', {}, normal);
+    normal.emit('done', {}, 'completed');
+    r.advanceBy(30_000, true);
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.status, row.error ?? null]), [['done', null]]);
+    const firstUrl = '/api/employee/files/download/DL712';
+    const retryUrl = '/api/employee/files/download/DL713';
+    const first = downloadItem(firstUrl, 'retry-success.txt');
+    await r.invoke('desktop:download', firstUrl, { attachmentRefId: '712' });
+    r.session.emit('will-download', {}, first);
+    first.emit('updated', {}, 'interrupted');
+    const failed = r.invoke('downloads:list', ctx).find(row => row.fileName === 'retry-success.txt');
+    await r.invoke('desktop:download', retryUrl, { attachmentRefId: '712', retryOf: failed.id });
+    r.advanceBy(5_000);
+    const retry = downloadItem(retryUrl, 'retry-success.txt');
+    r.session.emit('will-download', {}, retry);
+    retry.emit('done', {}, 'completed');
+    const dispatched = r.downloads.length;
+    r.advanceBy(30_000, true);
+    first.emit('updated', {}, 'progressing');
+    first.emit('done', {}, 'failed');
+    const rows = r.invoke('downloads:list', ctx);
+    assert.deepEqual(rows.filter(row => row.fileName === 'retry-success.txt').map(row => [row.id, row.status, row.error ?? null, row.retryCount ?? 0]), [
+      [failed.id, 'done', null, 1],
+    ]);
+    assert.equal(rows.length, 2);
+    assert.equal(r.downloads.length, dispatched);
+  } finally { r.cleanup(); }
+});
+
+test('ReviewF3 同账号重登清除等待中的重试后，旧定时器与迟到事件不误写超时错误', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const firstUrl = '/api/employee/files/download/DL721';
+    const retryUrl = '/api/employee/files/download/DL722';
+    const manualUrl = '/api/employee/files/download/DL723';
+    const first = downloadItem(firstUrl, 'relogin-timeout.txt');
+    await r.invoke('desktop:download', firstUrl, { attachmentRefId: '721' });
+    r.session.emit('will-download', {}, first);
+    first.emit('updated', {}, 'interrupted');
+    const [failed] = r.invoke('downloads:list', ctx);
+    await r.invoke('desktop:download', retryUrl, { attachmentRefId: '721', retryOf: failed.id });
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.id, row.status]), [[failed.id, 'starting']]);
+    r.advanceBy(5_000);
+    await r.invoke('cache:logout');
+    await r.invoke('cache:bind-account');
+    const reloginCtx = await r.invoke('cache:context');
+    assert.notEqual(reloginCtx, ctx);
+    r.advanceBy(20_000, true);
+    assert.deepEqual(r.invoke('downloads:list', reloginCtx).map(row => [row.id, row.status, row.error ?? null]), [
+      [failed.id, 'failed', null],
+    ]);
+    const late = downloadItem(retryUrl, 'relogin-timeout.txt');
+    r.session.emit('will-download', {}, late);
+    if (!late.cancelled) late.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: late.cancelled, target: late.target }, { cancelled: true, target: undefined });
+    assert.deepEqual(r.invoke('downloads:list', reloginCtx).map(row => [row.id, row.status, row.error ?? null]), [
+      [failed.id, 'failed', null],
+    ]);
+    await r.invoke('desktop:download', manualUrl, { attachmentRefId: '721', retryOf: failed.id });
+    const manual = downloadItem(manualUrl, 'relogin-timeout.txt');
+    r.session.emit('will-download', {}, manual);
+    manual.emit('done', {}, 'completed');
+    assert.deepEqual(r.invoke('downloads:list', reloginCtx).map(row => [row.id, row.status, row.error ?? null, row.retryCount ?? 0]), [
+      [failed.id, 'done', null, 1],
+    ]);
+  } finally { r.cleanup(); }
+});
+
+test('ReviewF4 prepareRetry 未结束超时不回写原生启动超时错误', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const firstUrl = '/api/employee/files/download/DL731';
+    const retryUrl = '/api/employee/files/download/DL732';
+    const stuck = downloadItem(firstUrl, 'prepare-timeout.txt', { onCancel: () => undefined });
+    await r.invoke('desktop:download', firstUrl, { attachmentRefId: '731' });
+    r.session.emit('will-download', {}, stuck);
+    stuck.emit('updated', {}, 'interrupted');
+    const [failed] = r.invoke('downloads:list', ctx);
+    assert.equal(failed.status, 'failed');
+    const pending = r.invoke('desktop:download', retryUrl, { attachmentRefId: '731', retryOf: failed.id });
+    r.advanceBy(2_000, true);
+    await assert.rejects(pending, /旧下载任务未结束，请稍后重试/);
+    r.advanceBy(20_000, true);
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.id, row.status, row.error ?? null]), [
+      [failed.id, 'failed', null],
+    ]);
+    assert.equal(r.downloads.length, 1);
+  } finally { r.cleanup(); }
+});
+
+async function verifyTimeoutStorageFailure(mode) {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const base = mode === 'list' ? 800 : 820;
+    const otherUrl = `/api/employee/files/download/DL${base + 1}`;
+    const firstUrl = `/api/employee/files/download/DL${base + 2}`;
+    const retryUrl = `/api/employee/files/download/DL${base + 3}`;
+    const manualUrl = `/api/employee/files/download/DL${base + 4}`;
+    const other = downloadItem(otherUrl, 'other-task.txt');
+    await r.invoke('desktop:download', otherUrl, { attachmentRefId: String(base + 1) });
+    r.session.emit('will-download', {}, other);
+    other.emit('done', {}, 'completed');
+    const otherRow = r.invoke('downloads:list', ctx).find(row => row.fileName === 'other-task.txt');
+    assert.equal(otherRow.status, 'done');
+    const first = downloadItem(firstUrl, 'storage-failure.txt');
+    await r.invoke('desktop:download', firstUrl, { attachmentRefId: String(base + 2) });
+    r.session.emit('will-download', {}, first);
+    first.emit('updated', {}, 'interrupted');
+    const [failed] = r.invoke('downloads:list', ctx).filter(row => row.fileName === 'storage-failure.txt');
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.error, undefined);
+    await r.invoke('desktop:download', retryUrl, { attachmentRefId: String(base + 2), retryOf: failed.id });
+    assert.deepEqual(r.invoke('downloads:list', ctx).filter(row => row.fileName === 'storage-failure.txt').map(row => [row.id, row.status, row.error ?? null]), [
+      [failed.id, 'starting', null],
+    ]);
+    const dispatched = r.downloads.length;
+    r.advanceBy(14_999);
+    assert.deepEqual(r.invoke('downloads:list', ctx).filter(row => row.fileName === 'storage-failure.txt').map(row => [row.id, row.status, row.error ?? null]), [
+      [failed.id, 'starting', null],
+    ]);
+    assert.equal(r.downloads.length, dispatched);
+
+    const originalList = Transfers.prototype.list;
+    const originalSave = Transfers.prototype.save;
+    let pendingThrow = true;
+    if (mode === 'list') {
+      Transfers.prototype.list = function (scope) {
+        if (pendingThrow) {
+          pendingThrow = false;
+          throw new Error('synthetic timeout list failure');
+        }
+        return originalList.call(this, scope);
+      };
+    } else {
+      Transfers.prototype.save = function (scope, id, metadata) {
+        if (pendingThrow && metadata && metadata.error === '下载启动超时，请重试') {
+          pendingThrow = false;
+          throw new Error('synthetic timeout save failure');
+        }
+        return originalSave.call(this, scope, id, metadata);
+      };
+    }
+    let timerError = null;
+    try {
+      r.advanceBy(1, true);
+    } catch (error) {
+      timerError = error;
+    } finally {
+      Transfers.prototype.list = originalList;
+      Transfers.prototype.save = originalSave;
+    }
+    assert.equal(timerError, null, `timeout timer escaped: ${timerError && timerError.message}`);
+
+    let rows = r.invoke('downloads:list', ctx);
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows.filter(row => row.fileName === 'storage-failure.txt').map(row => [row.id, row.status, row.error ?? null, row.retryCount ?? 0]), [
+      [failed.id, 'failed', null, 0],
+    ]);
+    assert.deepEqual(rows.filter(row => row.fileName === 'other-task.txt').map(row => [row.id, row.status, row.error ?? null]), [
+      [otherRow.id, 'done', null],
+    ]);
+    assert.equal(r.downloads.length, dispatched);
+    r.advanceBy(30_000, true);
+    assert.equal(r.downloads.length, dispatched);
+
+    const late = downloadItem(retryUrl, 'storage-failure.txt');
+    r.session.emit('will-download', {}, late);
+    if (!late.cancelled) late.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: late.cancelled, target: late.target }, { cancelled: true, target: undefined });
+    rows = r.invoke('downloads:list', ctx);
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows.filter(row => row.fileName === 'storage-failure.txt').map(row => [row.id, row.status, row.error ?? null]), [
+      [failed.id, 'failed', null],
+    ]);
+    assert.equal(r.downloads.length, dispatched);
+
+    await r.invoke('desktop:download', manualUrl, { attachmentRefId: String(base + 2), retryOf: failed.id });
+    assert.equal(r.downloads.length, dispatched + 1);
+    rows = r.invoke('downloads:list', ctx);
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows.filter(row => row.fileName === 'storage-failure.txt').map(row => [row.id, row.status, row.error ?? null]), [
+      [failed.id, 'starting', null],
+    ]);
+    assert.deepEqual(rows.filter(row => row.fileName === 'other-task.txt').map(row => [row.id, row.status, row.error ?? null]), [
+      [otherRow.id, 'done', null],
+    ]);
+    const manual = downloadItem(manualUrl, 'storage-failure.txt');
+    r.session.emit('will-download', {}, manual);
+    rows = r.invoke('downloads:list', ctx);
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows.filter(row => row.fileName === 'storage-failure.txt').map(row => [row.id, row.status, row.error ?? null, row.retryCount ?? 0]), [
+      [failed.id, 'pending', null, 1],
+    ]);
+    manual.emit('done', {}, 'completed');
+    rows = r.invoke('downloads:list', ctx);
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows.filter(row => row.fileName === 'storage-failure.txt').map(row => [row.id, row.status, row.error ?? null, row.retryCount ?? 0, row.savePath]), [
+      [failed.id, 'done', null, 1, manual.target],
+    ]);
+    assert.deepEqual(rows.filter(row => row.fileName === 'other-task.txt').map(row => [row.id, row.status, row.error ?? null]), [
+      [otherRow.id, 'done', null],
+    ]);
+    assert.equal(r.downloads.length, dispatched + 1);
+  } finally { r.cleanup(); }
+}
+
+test('ReviewG1 记录超时提示时列表读取合成抛错不逃逸且释放占用后可手动重试', async () => {
+  await verifyTimeoutStorageFailure('list');
+});
+
+test('ReviewG2 记录超时提示时保存写入合成抛错不逃逸且释放占用后可手动重试', async () => {
+  await verifyTimeoutStorageFailure('save');
+});
+
+test('ReviewG3 正常列表读取错误仍向上抛出不被超时提示保护吞掉', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const originalList = Transfers.prototype.list;
+    Transfers.prototype.list = function () { throw new Error('synthetic normal list failure'); };
+    try {
+      assert.throws(() => r.invoke('downloads:list', ctx), /synthetic normal list failure/);
+    } finally {
+      Transfers.prototype.list = originalList;
+    }
   } finally { r.cleanup(); }
 });

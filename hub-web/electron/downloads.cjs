@@ -88,6 +88,11 @@ class Downloads {
     if (row.status === 'done') throw new Error('该下载已完成');
     if (row.status !== 'failed') throw new Error('下载任务不可用，请重新下载');
   }
+  markRetryTimeout(scope, id) {
+    const row = this.list(scope).find(row => row.id === id && row.direction === 'download');
+    if (!row || row.status !== 'failed' || this.active.has(id)) return;
+    this.store.save(scope, id, { ...row, status: 'failed', error: '下载启动超时，请重试' });
+  }
   list(scope) {
     return this.store.list(scope).filter(row => row.direction === 'download').map(row => {
       const live = this.active.get(row.id);

@@ -118,6 +118,11 @@ function acquireRetryClaim(scope, session, retryOf) {
       claim.pending.expired = true;
       removePendingDownload(claim.pending.url, claim.pending);
       rememberExpiredDownload(claim.pending.url);
+      try {
+        downloads?.markRetryTimeout(claim.scope, claim.retryOf);
+      } catch {
+        // 超时提示读写失败不应阻止释放重试占用
+      }
     }
     releaseRetryClaim(claim);
   }, RETRY_START_TIMEOUT_MS);
@@ -564,7 +569,7 @@ app.whenReady().then(async () => {
     const scope = requireCache(context);
     const rows = downloads.list(scope);
     const starting = new Set([...retryClaims.values()].filter(claim => claim.scope === scope && claim.session === downloadSession && claim.started).map(claim => claim.retryOf));
-    return starting.size ? rows.map(row => starting.has(row.id) ? { ...row, status: 'starting' } : row) : rows;
+    return starting.size ? rows.map(row => starting.has(row.id) ? { ...row, status: 'starting', error: undefined } : row) : rows;
   });
   handle('downloads:control', (_event, context, id, action) => downloads.control(requireCache(context), id, action));
   handle('downloads:discard', (_event, context, id) => downloads.discard(requireCache(context), id));
