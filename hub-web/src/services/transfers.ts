@@ -29,6 +29,8 @@ let scopeAttempt = 0;
 let accountAttempt = 0;
 let refreshOrder = 0;
 let appliedRefreshOrder = 0;
+const clearedTransferMarks = new Map<string, number>();
+const transferKey = (direction: TransferRecord['direction'], id: string) => `${direction}\n${id}`;
 function updateDownloadRetry(id: string, expiresAt: number | null) {
   const next = { ...downloadRetryPending.value };
   if (expiresAt === null) delete next[id]; else next[id] = expiresAt;
@@ -87,6 +89,7 @@ async function transferScope() {
     activeUploads.clear(); uploadFiles.clear(); transferRecords.value = []; account = key;
     for (const timer of downloadRetryTimers.values()) clearTimeout(timer);
     downloadRetryTimers.clear(); downloadRetryOwners.clear(); downloadRetryPending.value = {};
+    clearedTransferMarks.clear();
   }
   return context;
 }
@@ -101,9 +104,16 @@ export async function refreshTransfers() {
   if (context !== account || version !== accountVersion) return;
   if (await currentContext() !== context || context !== account || version !== accountVersion || order <= appliedRefreshOrder) return;
   const local = transferRecords.value.filter(row => row.direction === 'upload');
-  transferRecords.value = [...saved.map(row => local.find(item => item.id === row.id) ?? { ...row, direction: 'upload' as const, status: row.status === 'pending' ? 'paused' : row.status }), ...local.filter(row => activeUploads.has(row.id) && !saved.some(item => item.id === row.id)), ...downloads];
+  const isCleared = (direction: TransferRecord['direction'], id: string) => {
+    const clearedAt = clearedTransferMarks.get(transferKey(direction, id));
+    return clearedAt !== undefined && clearedAt > order;
+  };
+  const visibleSaved = saved.filter(row => !isCleared('upload', row.id));
+  const visibleDownloads = downloads.filter(row => !isCleared(row.direction ?? 'download', row.id));
+  transferRecords.value = [...visibleSaved.map(row => local.find(item => item.id === row.id) ?? { ...row, direction: 'upload' as const, status: row.status === 'pending' ? 'paused' : row.status }), ...local.filter(row => activeUploads.has(row.id) && !visibleSaved.some(item => item.id === row.id)), ...visibleDownloads];
   appliedRefreshOrder = order;
-  for (const row of downloads) if (row.status !== 'failed') { const owner = ownersAtStart.get(row.id); if (owner) cancelDownloadRetry(row.id, owner); }
+  for (const [key, marked] of clearedTransferMarks) if (marked <= appliedRefreshOrder) clearedTransferMarks.delete(key);
+  for (const row of visibleDownloads) if (row.status !== 'failed') { const owner = ownersAtStart.get(row.id); if (owner) cancelDownloadRetry(row.id, owner); }
 }
 async function runUpload(record: TransferRecord, file: File, stage: boolean) {
   const controller = new AbortController();
@@ -154,12 +164,39 @@ export async function controlTransfer(record: TransferRecord, action: 'pause' | 
   }
 }
 export async function clearCompletedTransfers() {
-  const context = await transferScope();
-  for (const row of transferRecords.value.filter(row => row.status === 'done' || row.status === 'cancelled')) {
-    if (row.direction === 'upload') await discardUpload(row.id);
-    else if (context) await window.workforceDesktop!.discardDownload(context, row.id);
+  const targets = transferRecords.value.filter(row => row.status === 'done' || row.status === 'cancelled').map(row => ({ id: row.id, direction: row.direction }));
+  const version = accountVersion;
+  const startAccount = account;
+  const desktopBridge = typeof window !== 'undefined' && typeof window.workforceDesktop?.cacheContext === 'function';
+  let context: string | null = null;
+  if (desktopBridge) {
+    const attempt = ++scopeAttempt;
+    try { context = await currentContext(); } catch { return; }
+    if (attempt < accountAttempt || version !== accountVersion || !context || context !== startAccount) return;
+  } else {
+    context = await transferScope();
+    if (version !== accountVersion) return;
   }
-  transferRecords.value = transferRecords.value.filter(row => row.status !== 'done' && row.status !== 'cancelled');
+  let failure: unknown = null;
+  let failed = false;
+  for (const target of targets) {
+    if (version !== accountVersion || (context && context !== account)) break;
+    const current = transferRecords.value.find(row => row.id === target.id && row.direction === target.direction);
+    if (!current || (current.status !== 'done' && current.status !== 'cancelled')) continue;
+    try {
+      if (context) {
+        if (target.direction === 'upload') await window.workforceDesktop!.discardUpload(context, target.id);
+        else await window.workforceDesktop!.discardDownload(context, target.id);
+      }
+    } catch (error) {
+      if (!failed) { failure = error; failed = true; }
+      continue;
+    }
+    if (version !== accountVersion || (context && context !== account)) break;
+    clearedTransferMarks.set(transferKey(target.direction, target.id), ++refreshOrder);
+    transferRecords.value = transferRecords.value.filter(row => !(row.id === target.id && row.direction === target.direction && (row.status === 'done' || row.status === 'cancelled')));
+  }
+  if (failed) throw failure;
 }
 export async function uploads() { const context = await currentContext(); return context ? window.workforceDesktop!.uploads(context) : []; }
 export async function retryUpload(id: string) {
