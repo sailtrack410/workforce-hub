@@ -85,11 +85,30 @@ async function readTransferContext(): Promise<{ context: string | null; failed: 
     return { context: null, failed: true };
   }
 }
-async function transferScope(skipTransientFailure = false) {
+const scopeContextFailed = Symbol('scope-context-failed');
+const scopeContextChanged = Symbol('scope-context-changed');
+async function manualTransferScope(): Promise<string | null | typeof scopeContextFailed | typeof scopeContextChanged> {
+  const version = accountVersion;
+  const startAccount = account;
+  const desktopBridge = typeof window !== 'undefined' && typeof window.workforceDesktop?.cacheContext === 'function';
+  const attempt = scopeAttempt + 1;
+  const startUser = useSessionStore().user;
+  const startUserId = startUser?.userId;
+  const stableUser = startUser === useSessionStore().user;
+  const scope = await transferScope();
+  if (scope === scopeContextFailed) return scopeContextFailed;
+  const currentUser = useSessionStore().user;
+  if (currentUser?.userId !== startUserId || (stableUser && currentUser !== startUser)) return scopeContextChanged;
+  if (accountAttempt > attempt) return scopeContextChanged;
+  if (desktopBridge && (!scope || scope !== account)) return scopeContextChanged;
+  if (account === startAccount && (accountVersion !== version || (desktopBridge && scope !== startAccount))) return scopeContextChanged;
+  return scope;
+}
+async function transferScope(skipTransientFailure = false): Promise<string | null | typeof scopeContextFailed> {
   const attempt = ++scopeAttempt;
   const result = await readTransferContext();
-  if (result.failed && skipTransientFailure) return null;
-  const context = result.failed ? null : result.context;
+  if (result.failed) return skipTransientFailure ? null : scopeContextFailed;
+  const context = result.context;
   const key = context ?? String(useSessionStore().user?.userId ?? '');
   if (account !== key) {
     if (attempt < accountAttempt) return null;
@@ -107,7 +126,7 @@ export async function refreshTransfers() {
   const order = ++refreshOrder;
   const ownersAtStart = new Map(downloadRetryOwners);
   const context = await transferScope(true);
-  if (!context) return;
+  if (!context || context === scopeContextFailed) return;
   const version = accountVersion;
   const [saved, downloads] = await Promise.all([window.workforceDesktop!.uploads(context), window.workforceDesktop?.downloads?.(context) ?? []]);
   if (order <= appliedRefreshOrder) return;
@@ -147,13 +166,17 @@ async function runUpload(record: TransferRecord, file: File, stage: boolean) {
   }
 }
 export async function startDriveUpload(file: File, folderId: string | null) {
-  await transferScope();
+  const scope = await manualTransferScope();
+  if (scope === scopeContextFailed) throw new Error('登录状态读取失败，请稍后重试');
+  if (scope === scopeContextChanged) throw new Error('登录状态已变化，请稍后重试');
   const record: TransferRecord = { id: crypto.randomUUID(), fileName: file.name, mimeType: file.type, fileSize: file.size, ownerType: 'PERSONAL_FILE', folderId, createdAt: Date.now(), direction: 'upload', status: 'pending' };
   transferRecords.value.unshift(record);
   return runUpload(transferRecords.value[0], file, true);
 }
 export async function controlTransfer(record: TransferRecord, action: 'pause' | 'resume' | 'cancel') {
-  const context = await transferScope();
+  const context = await manualTransferScope();
+  if (context === scopeContextFailed) throw new Error(record.direction === 'download' ? '下载记录不可用' : '登录状态读取失败，请稍后重试');
+  if (context === scopeContextChanged) throw new Error(record.direction === 'download' ? '下载记录不可用' : '登录状态已变化，请稍后重试');
   if (record.direction === 'download') {
     if (!context) throw new Error('下载记录不可用');
     await window.workforceDesktop!.controlDownload(context, record.id, action);
@@ -184,8 +207,9 @@ export async function clearCompletedTransfers() {
     try { context = await currentContext(); } catch { return; }
     if (attempt < accountAttempt || version !== accountVersion || !context || context !== startAccount) return;
   } else {
-    context = await transferScope();
-    if (version !== accountVersion) return;
+    const scoped = await transferScope();
+    if (scoped === scopeContextFailed || version !== accountVersion) return;
+    context = scoped;
   }
   let failure: unknown = null;
   let failed = false;
