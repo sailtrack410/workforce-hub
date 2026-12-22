@@ -44,9 +44,11 @@ let transfers;
 let downloads;
 let downloadSession = 0;
 const pendingDownloads = new Map();
+const expiredDownloads = new Map();
 const retryClaims = new Map();
 const PENDING_DOWNLOAD_TTL_MS = 10 * 60_000;
 const MAX_PENDING_DOWNLOADS = 200;
+const MAX_EXPIRED_DOWNLOADS = 200;
 const RETRY_START_TIMEOUT_MS = 15_000;
 let reminderTimer;
 let remindersOffline = false;
@@ -70,9 +72,19 @@ function closeImageViewer(destroy = true) {
   if (destroy && viewer && !viewer.isDestroyed()) viewer.destroy();
 }
 
+function rememberExpiredDownload(url) {
+  expiredDownloads.delete(url);
+  expiredDownloads.set(url, true);
+  if (expiredDownloads.size > MAX_EXPIRED_DOWNLOADS) expiredDownloads.delete(expiredDownloads.keys().next().value);
+}
+
 function prunePendingDownloads(now = Date.now()) {
   for (const [url, queue] of pendingDownloads) {
-    const kept = queue.filter(entry => now - entry.createdAt < PENDING_DOWNLOAD_TTL_MS);
+    const kept = [];
+    for (const entry of queue) {
+      if (now - entry.createdAt < PENDING_DOWNLOAD_TTL_MS) kept.push(entry);
+      else rememberExpiredDownload(url);
+    }
     if (kept.length) pendingDownloads.set(url, kept); else pendingDownloads.delete(url);
   }
 }
@@ -102,7 +114,11 @@ function acquireRetryClaim(scope, session, retryOf) {
   const claim = { key, scope, session, retryOf, pending: null, started: false, timer: undefined };
   claim.timer = setTimeout(() => {
     if (retryClaims.get(key) !== claim) return;
-    if (claim.pending) claim.pending.expired = true;
+    if (claim.pending) {
+      claim.pending.expired = true;
+      removePendingDownload(claim.pending.url, claim.pending);
+      rememberExpiredDownload(claim.pending.url);
+    }
     releaseRetryClaim(claim);
   }, RETRY_START_TIMEOUT_MS);
   claim.timer?.unref?.();
@@ -113,7 +129,7 @@ function acquireRetryClaim(scope, session, retryOf) {
 function queuePendingDownload(url, metadata, claim = null) {
   ensurePendingDownloadCapacity();
   const queue = pendingDownloads.get(url) || [];
-  const pending = { scope: activeAccount?.scope, session: downloadSession, metadata, createdAt: Date.now(), expired: false, claim };
+  const pending = { url, scope: activeAccount?.scope, session: downloadSession, metadata, createdAt: Date.now(), expired: false, claim };
   queue.push(pending);
   pendingDownloads.set(url, queue);
   if (claim) { claim.pending = pending; claim.started = true; }
@@ -650,13 +666,21 @@ app.whenReady().then(async () => {
   const session = require('electron').session.defaultSession;
   session.on('will-download', (_event, item) => {
     try {
+      prunePendingDownloads();
       const url = item.getURLChain()[0] || item.getURL();
       const queue = pendingDownloads.get(url);
       const pending = queue?.shift();
       if (!queue?.length) pendingDownloads.delete(url);
       if (pending) {
         releaseRetryClaim(pending.claim);
-        if (pending.expired || pending.session !== downloadSession || pending.scope !== activeAccount?.scope) { item.cancel(); return; }
+        if (pending.expired || pending.session !== downloadSession || pending.scope !== activeAccount?.scope) {
+          if (pending.expired) rememberExpiredDownload(url);
+          item.cancel();
+          return;
+        }
+      } else if (expiredDownloads.has(url)) {
+        item.cancel();
+        return;
       }
       const target = downloadPath(preferences.get().downloadDirectory, item.getFilename(), downloadPaths);
       const owner = {};

@@ -914,3 +914,398 @@ test('待关联队列达到容量上限时派发前限流，消费后释放容�
     assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.fileName, row.attachmentRefId]).sort(), [['next.txt', '700'], ['q0.txt', '600']]);
   } finally { r.cleanup(); }
 });
+
+test('ReviewD1 重试超时且 10 分钟 TTL 前清理等待表，迟到事件仍被丢弃且不影响其他下载', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const firstUrl = '/api/employee/files/download/DL601';
+    const retryUrl = '/api/employee/files/download/DL602';
+    const otherUrl = '/api/employee/files/download/DL603';
+    const first = downloadItem(firstUrl, 'slow.txt');
+    await r.invoke('desktop:download', firstUrl, { attachmentRefId: '601' });
+    r.session.emit('will-download', {}, first);
+    first.emit('updated', {}, 'interrupted');
+    const [failed] = r.invoke('downloads:list', ctx);
+    await r.invoke('desktop:download', retryUrl, { attachmentRefId: '601', retryOf: failed.id });
+    r.advanceBy(15_000, true);
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.id, row.status]), [[failed.id, 'failed']]);
+    r.advanceBy(10 * 60_000 - 15_000 - 1);
+    await r.invoke('desktop:download', otherUrl, { attachmentRefId: '602' });
+    const other = downloadItem(otherUrl, 'other.txt');
+    r.session.emit('will-download', {}, other);
+    other.emit('done', {}, 'completed');
+    assert.equal(other.target, path.join(r.dir, 'other.txt'));
+    const late = downloadItem(retryUrl, 'late.txt');
+    r.session.emit('will-download', {}, late);
+    if (!late.cancelled) late.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: late.cancelled, target: late.target }, { cancelled: true, target: undefined });
+    const rows = r.invoke('downloads:list', ctx);
+    assert.equal(rows.length, 2);
+    assert.ok(rows.some(row => row.id === failed.id && row.status === 'failed'));
+    assert.ok(rows.some(row => row.fileName === 'other.txt' && row.status === 'done'));
+    assert.ok(!rows.some(row => row.fileName === 'late.txt'));
+  } finally { r.cleanup(); }
+});
+
+test('ReviewD2 重试超时并经过 10 分钟 TTL 清理后，迟到事件不得分配路径或新增记录且不干扰手动重试', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const firstUrl = '/api/employee/files/download/DL611';
+    const retryUrl = '/api/employee/files/download/DL612';
+    const otherUrl = '/api/employee/files/download/DL613';
+    const manualUrl = '/api/employee/files/download/DL614';
+    const first = downloadItem(firstUrl, 'slow.txt');
+    await r.invoke('desktop:download', firstUrl, { attachmentRefId: '611' });
+    r.session.emit('will-download', {}, first);
+    first.emit('updated', {}, 'interrupted');
+    const [failed] = r.invoke('downloads:list', ctx);
+    await r.invoke('desktop:download', retryUrl, { attachmentRefId: '611', retryOf: failed.id });
+    r.advanceBy(15_000, true);
+    r.advanceBy(10 * 60_000);
+    await r.invoke('desktop:download', otherUrl, { attachmentRefId: '613' });
+    const other = downloadItem(otherUrl, 'other.txt');
+    r.session.emit('will-download', {}, other);
+    other.emit('done', {}, 'completed');
+    const otherRow = r.invoke('downloads:list', ctx).find(row => row.fileName === 'other.txt');
+    assert.equal(otherRow.status, 'done');
+    const late = downloadItem(retryUrl, 'late.txt');
+    r.session.emit('will-download', {}, late);
+    if (!late.cancelled) late.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: late.cancelled, target: late.target }, { cancelled: true, target: undefined });
+    const rowsBeforeRetry = r.invoke('downloads:list', ctx);
+    assert.deepEqual(rowsBeforeRetry.map(row => [row.fileName, row.status]).sort(), [['other.txt', 'done'], ['slow.txt', 'failed']]);
+    await r.invoke('desktop:download', manualUrl, { attachmentRefId: '611', retryOf: failed.id });
+    const manual = downloadItem(manualUrl, 'slow.txt');
+    r.session.emit('will-download', {}, manual);
+    manual.emit('done', {}, 'completed');
+    assert.equal(manual.target, path.join(r.dir, 'slow.txt'));
+    const finalRows = r.invoke('downloads:list', ctx);
+    assert.deepEqual(finalRows.map(row => [row.id, row.fileName, row.status, row.savePath]).sort(), [
+      [failed.id, 'slow.txt', 'done', path.join(r.dir, 'slow.txt')],
+      [otherRow.id, 'other.txt', 'done', path.join(r.dir, 'other.txt')],
+    ].sort());
+  } finally { r.cleanup(); }
+});
+
+test('ReviewD3 同账号重新登录期间清理过期等待项后，旧重试迟到事件仍被丢弃且新任务正常', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const firstUrl = '/api/employee/files/download/DL621';
+    const retryUrl = '/api/employee/files/download/DL622';
+    const normalUrl = '/api/employee/files/download/DL623';
+    const manualUrl = '/api/employee/files/download/DL624';
+    const first = downloadItem(firstUrl, 'slow.txt');
+    await r.invoke('desktop:download', firstUrl, { attachmentRefId: '621' });
+    r.session.emit('will-download', {}, first);
+    first.emit('updated', {}, 'interrupted');
+    const [failed] = r.invoke('downloads:list', ctx);
+    await r.invoke('desktop:download', retryUrl, { attachmentRefId: '621', retryOf: failed.id });
+    r.advanceBy(15_000, true);
+    r.advanceBy(10 * 60_000);
+    await r.invoke('cache:logout');
+    await r.invoke('cache:bind-account');
+    const reloginCtx = await r.invoke('cache:context');
+    assert.notEqual(reloginCtx, ctx);
+    const late = downloadItem(retryUrl, 'late.txt');
+    r.session.emit('will-download', {}, late);
+    if (!late.cancelled) late.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: late.cancelled, target: late.target }, { cancelled: true, target: undefined });
+    assert.deepEqual(r.invoke('downloads:list', reloginCtx).map(row => [row.id, row.status]), [[failed.id, 'failed']]);
+    await r.invoke('desktop:download', normalUrl, { attachmentRefId: '623' });
+    const normal = downloadItem(normalUrl, 'normal.txt');
+    r.session.emit('will-download', {}, normal);
+    normal.emit('done', {}, 'completed');
+    assert.equal(normal.target, path.join(r.dir, 'normal.txt'));
+    await r.invoke('desktop:download', manualUrl, { attachmentRefId: '621', retryOf: failed.id });
+    const manual = downloadItem(manualUrl, 'slow.txt');
+    r.session.emit('will-download', {}, manual);
+    manual.emit('done', {}, 'completed');
+    assert.equal(manual.target, path.join(r.dir, 'slow.txt'));
+    assert.deepEqual(r.invoke('downloads:list', reloginCtx).map(row => [row.fileName, row.status]).sort(), [['normal.txt', 'done'], ['slow.txt', 'done']]);
+  } finally { r.cleanup(); }
+});
+
+test('ReviewD4 重试超时后的过期任务不占用有效等待队列容量且队列保持有界', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const firstUrl = '/api/employee/files/download/DL631';
+    const retryUrl = '/api/employee/files/download/DL632';
+    const first = downloadItem(firstUrl, 'slow.txt');
+    await r.invoke('desktop:download', firstUrl, { attachmentRefId: '631' });
+    r.session.emit('will-download', {}, first);
+    first.emit('updated', {}, 'interrupted');
+    const [failed] = r.invoke('downloads:list', ctx);
+    await r.invoke('desktop:download', retryUrl, { attachmentRefId: '631', retryOf: failed.id });
+    r.advanceBy(15_000, true);
+    const urls = [];
+    for (let i = 0; i < 200; ++i) {
+      const url = '/api/employee/files/download/QD' + i;
+      urls.push(url);
+      await r.invoke('desktop:download', url, { attachmentRefId: String(700 + i) });
+    }
+    const dispatched = r.downloads.length;
+    await assert.rejects(r.invoke('desktop:download', '/api/employee/files/download/QD-overflow', { attachmentRefId: '899' }), /下载等待任务过多，请稍后重试/);
+    assert.equal(r.downloads.length, dispatched);
+    const late = downloadItem(retryUrl, 'late.txt');
+    r.session.emit('will-download', {}, late);
+    if (!late.cancelled) late.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: late.cancelled, target: late.target }, { cancelled: true, target: undefined });
+    const q0 = downloadItem(urls[0], 'q0.txt');
+    r.session.emit('will-download', {}, q0);
+    q0.emit('done', {}, 'completed');
+    assert.equal(q0.target, path.join(r.dir, 'q0.txt'));
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.fileName, row.status]).sort(), [['q0.txt', 'done'], ['slow.txt', 'failed']]);
+    const nextUrl = '/api/employee/files/download/QD-next';
+    await r.invoke('desktop:download', nextUrl, { attachmentRefId: '899' });
+    const next = downloadItem(nextUrl, 'next.txt');
+    r.session.emit('will-download', {}, next);
+    next.emit('done', {}, 'completed');
+    assert.equal(next.target, path.join(r.dir, 'next.txt'));
+    assert.ok(!r.invoke('downloads:list', ctx).some(row => row.fileName === 'late.txt'));
+  } finally { r.cleanup(); }
+});
+
+async function seedExpiredRetry(r, prefix) {
+  await r.invoke('settings:choose-download-directory');
+  await r.invoke('cache:bind-account');
+  const ctx = await r.invoke('cache:context');
+  const firstUrl = `/api/employee/files/download/${prefix}-1`;
+  const retryUrl = `/api/employee/files/download/${prefix}-2`;
+  const manualUrl = `/api/employee/files/download/${prefix}-3`;
+  const first = downloadItem(firstUrl, 'slow.txt');
+  await r.invoke('desktop:download', firstUrl, { attachmentRefId: prefix });
+  r.session.emit('will-download', {}, first);
+  first.emit('updated', {}, 'interrupted');
+  const [failed] = r.invoke('downloads:list', ctx);
+  await r.invoke('desktop:download', retryUrl, { attachmentRefId: prefix, retryOf: failed.id });
+  r.advanceBy(15_001, true);
+  r.advanceBy(10 * 60_000);
+  return { ctx, firstUrl, retryUrl, manualUrl, failed };
+}
+
+test('ReviewE1 同账号重新登录取消已入队重试，失败记录仍可手动重试', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const firstUrl = '/api/employee/files/download/DL701';
+    const retryUrl = '/api/employee/files/download/DL702';
+    const manualUrl = '/api/employee/files/download/DL703';
+    const first = downloadItem(firstUrl, 'slow.txt');
+    await r.invoke('desktop:download', firstUrl, { attachmentRefId: '701' });
+    r.session.emit('will-download', {}, first);
+    first.emit('updated', {}, 'interrupted');
+    const [failed] = r.invoke('downloads:list', ctx);
+    await r.invoke('desktop:download', retryUrl, { attachmentRefId: '701', retryOf: failed.id });
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.id, row.status]), [[failed.id, 'starting']]);
+    await r.invoke('cache:logout');
+    await r.invoke('cache:bind-account');
+    const reloginCtx = await r.invoke('cache:context');
+    assert.notEqual(reloginCtx, ctx);
+    assert.deepEqual(r.invoke('downloads:list', reloginCtx).map(row => [row.id, row.status]), [[failed.id, 'failed']]);
+    const late = downloadItem(retryUrl, 'slow.txt');
+    r.session.emit('will-download', {}, late);
+    if (!late.cancelled) late.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: late.cancelled, target: late.target }, { cancelled: true, target: undefined });
+    await r.invoke('desktop:download', manualUrl, { attachmentRefId: '701', retryOf: failed.id });
+    const manual = downloadItem(manualUrl, 'slow.txt');
+    r.session.emit('will-download', {}, manual);
+    manual.emit('done', {}, 'completed');
+    assert.equal(manual.target, path.join(r.dir, 'slow.txt'));
+    assert.deepEqual(r.invoke('downloads:list', reloginCtx).map(row => [row.id, row.status, row.savePath]), [[failed.id, 'done', path.join(r.dir, 'slow.txt')]]);
+  } finally { r.cleanup(); }
+});
+
+test('ReviewE2 超过 TTL 清理后旧迟到事件先到，不得占用新重试路径或新增重复记录', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    const { ctx, retryUrl, manualUrl, failed } = await seedExpiredRetry(r, '801');
+    await r.invoke('desktop:download', manualUrl, { attachmentRefId: '801', retryOf: failed.id });
+    const old = downloadItem(retryUrl, 'slow.txt');
+    r.session.emit('will-download', {}, old);
+    const manual = downloadItem(manualUrl, 'slow.txt');
+    r.session.emit('will-download', {}, manual);
+    manual.emit('done', {}, 'completed');
+    const rows = r.invoke('downloads:list', ctx);
+    assert.deepEqual({ cancelled: old.cancelled, target: old.target }, { cancelled: true, target: undefined });
+    assert.equal(manual.target, path.join(r.dir, 'slow.txt'));
+    assert.deepEqual(rows.map(row => [row.id, row.status, row.savePath]), [[failed.id, 'done', path.join(r.dir, 'slow.txt')]]);
+  } finally { r.cleanup(); }
+});
+
+test('ReviewE3 新重试完成后旧迟到事件到达，不得覆盖新结果或新增重复记录', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    const { ctx, retryUrl, manualUrl, failed } = await seedExpiredRetry(r, '811');
+    await r.invoke('desktop:download', manualUrl, { attachmentRefId: '811', retryOf: failed.id });
+    const manual = downloadItem(manualUrl, 'slow.txt');
+    r.session.emit('will-download', {}, manual);
+    manual.emit('done', {}, 'completed');
+    const old = downloadItem(retryUrl, 'slow.txt');
+    r.session.emit('will-download', {}, old);
+    if (!old.cancelled) old.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: old.cancelled, target: old.target }, { cancelled: true, target: undefined });
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.id, row.status, row.savePath]), [[failed.id, 'done', path.join(r.dir, 'slow.txt')]]);
+  } finally { r.cleanup(); }
+});
+
+test('ReviewE4 过期标记存在时同 URL 新重试任务按 pending 优先受理，后续同 URL 迟到事件被丢弃', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const firstUrl = '/api/employee/files/download/DL821';
+    const retryUrl = '/api/employee/files/download/DL822';
+    const first = downloadItem(firstUrl, 'slow.txt');
+    await r.invoke('desktop:download', firstUrl, { attachmentRefId: '821' });
+    r.session.emit('will-download', {}, first);
+    first.emit('updated', {}, 'interrupted');
+    const [failed] = r.invoke('downloads:list', ctx);
+    await r.invoke('desktop:download', retryUrl, { attachmentRefId: '821', retryOf: failed.id });
+    r.advanceBy(15_001, true);
+    await r.invoke('desktop:download', retryUrl, { attachmentRefId: '821', retryOf: failed.id });
+    const current = downloadItem(retryUrl, 'slow.txt');
+    r.session.emit('will-download', {}, current);
+    current.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: current.cancelled, target: current.target }, { cancelled: false, target: path.join(r.dir, 'slow.txt') });
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.id, row.status, row.savePath]), [[failed.id, 'done', path.join(r.dir, 'slow.txt')]]);
+    const late = downloadItem(retryUrl, 'slow.txt');
+    r.session.emit('will-download', {}, late);
+    if (!late.cancelled) late.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: late.cancelled, target: late.target }, { cancelled: true, target: undefined });
+    assert.equal(r.invoke('downloads:list', ctx).length, 1);
+  } finally { r.cleanup(); }
+});
+
+test('ReviewE5 过期标记不会误取消其他 URL 的合法无待关联原生下载', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const staleUrl = '/api/employee/files/download/DL831';
+    await r.invoke('desktop:download', staleUrl, { attachmentRefId: '831' });
+    r.advanceBy(10 * 60_000 + 1);
+    await r.invoke('desktop:download', '/api/employee/files/download/DL832', { attachmentRefId: '832' });
+    const legacy = downloadItem('/api/employee/files/download/DL833', 'legacy-e5.txt');
+    r.session.emit('will-download', {}, legacy);
+    legacy.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: legacy.cancelled, target: legacy.target }, { cancelled: false, target: path.join(r.dir, 'legacy-e5.txt') });
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.fileName, row.status, row.savePath]), [['legacy-e5.txt', 'done', path.join(r.dir, 'legacy-e5.txt')]]);
+  } finally { r.cleanup(); }
+});
+
+test('ReviewE6 过期标记存在时同 URL 无待关联事件被丢弃（合成同 URL 复用场景）', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const staleUrl = '/api/employee/files/download/DL841';
+    await r.invoke('desktop:download', staleUrl, { attachmentRefId: '841' });
+    r.advanceBy(10 * 60_000 + 1);
+    await r.invoke('desktop:download', '/api/employee/files/download/DL842', { attachmentRefId: '842' });
+    const late = downloadItem(staleUrl, 'late-e6.txt');
+    r.session.emit('will-download', {}, late);
+    if (!late.cancelled) late.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: late.cancelled, target: late.target }, { cancelled: true, target: undefined });
+    const valid = downloadItem('/api/employee/files/download/DL842', 'valid-e6.txt');
+    r.session.emit('will-download', {}, valid);
+    valid.emit('done', {}, 'completed');
+    assert.equal(valid.target, path.join(r.dir, 'valid-e6.txt'));
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.fileName, row.status]), [['valid-e6.txt', 'done']]);
+  } finally { r.cleanup(); }
+});
+
+test('ReviewE7 普通待关联项在 TTL 前触发清理仍正常受理', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const url = '/api/employee/files/download/DL851';
+    await r.invoke('desktop:download', url, { attachmentRefId: '851' });
+    r.advanceBy(10 * 60_000 - 1);
+    await r.invoke('desktop:download', '/api/employee/files/download/DL852', { attachmentRefId: '852' });
+    const item = downloadItem(url, 'before-ttl.txt');
+    r.session.emit('will-download', {}, item);
+    item.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: item.cancelled, target: item.target }, { cancelled: false, target: path.join(r.dir, 'before-ttl.txt') });
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.fileName, row.status]), [['before-ttl.txt', 'done']]);
+  } finally { r.cleanup(); }
+});
+
+test('ReviewE8 普通待关联项超过 TTL 触发清理后，迟到事件不得转成新下载', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const url = '/api/employee/files/download/DL861';
+    await r.invoke('desktop:download', url, { attachmentRefId: '861' });
+    r.advanceBy(10 * 60_000 + 1);
+    await r.invoke('desktop:download', '/api/employee/files/download/DL862', { attachmentRefId: '862' });
+    const late = downloadItem(url, 'late-e8.txt');
+    r.session.emit('will-download', {}, late);
+    if (!late.cancelled) late.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: late.cancelled, target: late.target }, { cancelled: true, target: undefined });
+    const valid = downloadItem('/api/employee/files/download/DL862', 'valid-e8.txt');
+    r.session.emit('will-download', {}, valid);
+    valid.emit('done', {}, 'completed');
+    assert.equal(valid.target, path.join(r.dir, 'valid-e8.txt'));
+    assert.deepEqual(r.invoke('downloads:list', ctx).map(row => [row.fileName, row.status]), [['valid-e8.txt', 'done']]);
+  } finally { r.cleanup(); }
+});
+
+test('ReviewE9 普通待关联项超过 TTL 但未触发清理时，迟到事件仍不得转成新下载', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const url = '/api/employee/files/download/DL871';
+    await r.invoke('desktop:download', url, { attachmentRefId: '871' });
+    r.advanceBy(10 * 60_000 + 1);
+    const late = downloadItem(url, 'late-e9.txt');
+    r.session.emit('will-download', {}, late);
+    if (!late.cancelled) late.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: late.cancelled, target: late.target }, { cancelled: true, target: undefined });
+    assert.deepEqual(r.invoke('downloads:list', ctx), []);
+  } finally { r.cleanup(); }
+});
+
+test('ReviewE10 恰好 200 条过期标记内，迟到事件仍被丢弃', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const ctx = await r.invoke('cache:context');
+    const urls = [];
+    for (let i = 0; i < 200; ++i) {
+      const url = '/api/employee/files/download/EV' + i;
+      urls.push(url);
+      await r.invoke('desktop:download', url, { attachmentRefId: String(1000 + i) });
+    }
+    r.advanceBy(10 * 60_000 + 1);
+    await r.invoke('desktop:download', '/api/employee/files/download/EV200', { attachmentRefId: '1200' });
+    const late = downloadItem(urls[0], 'late-e10.txt');
+    r.session.emit('will-download', {}, late);
+    if (!late.cancelled) late.emit('done', {}, 'completed');
+    assert.deepEqual({ cancelled: late.cancelled, target: late.target }, { cancelled: true, target: undefined });
+    assert.deepEqual(r.invoke('downloads:list', ctx), []);
+  } finally { r.cleanup(); }
+});
