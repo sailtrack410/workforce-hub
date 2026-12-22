@@ -24,6 +24,11 @@ const activeUploads = new Map<string, AbortController>();
 const uploadFiles = new Map<string, File>();
 const cancelling = new Set<string>();
 let account = '';
+let accountVersion = 0;
+let scopeAttempt = 0;
+let accountAttempt = 0;
+let refreshOrder = 0;
+let appliedRefreshOrder = 0;
 function updateDownloadRetry(id: string, expiresAt: number | null) {
   const next = { ...downloadRetryPending.value };
   if (expiresAt === null) delete next[id]; else next[id] = expiresAt;
@@ -71,9 +76,13 @@ export function cancelDownloadRetry(id: string, token?: symbol) {
   if (id in downloadRetryPending.value) updateDownloadRetry(id, null);
 }
 async function transferScope() {
+  const attempt = ++scopeAttempt;
   const context = await currentContext();
   const key = context ?? String(useSessionStore().user?.userId ?? '');
   if (account !== key) {
+    if (attempt < accountAttempt) return null;
+    accountAttempt = attempt;
+    accountVersion += 1;
     for (const controller of activeUploads.values()) controller.abort();
     activeUploads.clear(); uploadFiles.clear(); transferRecords.value = []; account = key;
     for (const timer of downloadRetryTimers.values()) clearTimeout(timer);
@@ -82,13 +91,19 @@ async function transferScope() {
   return context;
 }
 export async function refreshTransfers() {
+  const order = ++refreshOrder;
+  const ownersAtStart = new Map(downloadRetryOwners);
   const context = await transferScope();
   if (!context) return;
+  const version = accountVersion;
   const [saved, downloads] = await Promise.all([window.workforceDesktop!.uploads(context), window.workforceDesktop?.downloads?.(context) ?? []]);
-  if (context !== account || await currentContext() !== context) return;
+  if (order <= appliedRefreshOrder) return;
+  if (context !== account || version !== accountVersion) return;
+  if (await currentContext() !== context || context !== account || version !== accountVersion || order <= appliedRefreshOrder) return;
   const local = transferRecords.value.filter(row => row.direction === 'upload');
   transferRecords.value = [...saved.map(row => local.find(item => item.id === row.id) ?? { ...row, direction: 'upload' as const, status: row.status === 'pending' ? 'paused' : row.status }), ...local.filter(row => activeUploads.has(row.id) && !saved.some(item => item.id === row.id)), ...downloads];
-  for (const row of downloads) if (row.status !== 'failed') cancelDownloadRetry(row.id);
+  appliedRefreshOrder = order;
+  for (const row of downloads) if (row.status !== 'failed') { const owner = ownersAtStart.get(row.id); if (owner) cancelDownloadRetry(row.id, owner); }
 }
 async function runUpload(record: TransferRecord, file: File, stage: boolean) {
   const controller = new AbortController();
