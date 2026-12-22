@@ -29,6 +29,7 @@ let scopeAttempt = 0;
 let accountAttempt = 0;
 let refreshOrder = 0;
 let appliedRefreshOrder = 0;
+let accountUser: unknown;
 const clearedTransferMarks = new Map<string, number>();
 const transferKey = (direction: TransferRecord['direction'], id: string) => `${direction}\n${id}`;
 function updateDownloadRetry(id: string, expiresAt: number | null) {
@@ -92,14 +93,14 @@ async function manualTransferScope(): Promise<string | null | typeof scopeContex
   const startAccount = account;
   const desktopBridge = typeof window !== 'undefined' && typeof window.workforceDesktop?.cacheContext === 'function';
   const attempt = scopeAttempt + 1;
-  const startUser = useSessionStore().user;
+  const session = useSessionStore();
+  const startUser = session.user;
   const startUserId = startUser?.userId;
-  const stableUser = startUser === useSessionStore().user;
   const scope = await transferScope();
   if (scope === scopeContextFailed) return scopeContextFailed;
-  const currentUser = useSessionStore().user;
-  if (currentUser?.userId !== startUserId || (stableUser && currentUser !== startUser)) return scopeContextChanged;
-  if (accountAttempt > attempt) return scopeContextChanged;
+  const currentUser = session.user;
+  if (currentUser?.userId !== startUserId || currentUser !== startUser) return scopeContextChanged;
+  if (accountAttempt > attempt && startUser !== accountUser) return scopeContextChanged;
   if (desktopBridge && (!scope || scope !== account)) return scopeContextChanged;
   if (account === startAccount && (accountVersion !== version || (desktopBridge && scope !== startAccount))) return scopeContextChanged;
   return scope;
@@ -114,6 +115,7 @@ async function transferScope(skipTransientFailure = false): Promise<string | nul
     if (attempt < accountAttempt) return null;
     accountAttempt = attempt;
     accountVersion += 1;
+    try { accountUser = useSessionStore().user; } catch { accountUser = undefined; }
     for (const controller of activeUploads.values()) controller.abort();
     activeUploads.clear(); uploadFiles.clear(); transferRecords.value = []; account = key;
     for (const timer of downloadRetryTimers.values()) clearTimeout(timer);
