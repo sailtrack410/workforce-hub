@@ -167,3 +167,67 @@ it('ReviewN5 稳定会话正常首次进入未绑定账号时首次上传可用'
   expect(vi.mocked(uploadEmployeeFile)).toHaveBeenCalledTimes(1);
   expect(fresh.transferRecords.value.find(item => item.fileName === 'first.txt')).toMatchObject({ status: 'done', received: 12 });
 });
+
+it('PR24-R03 同账号重登时忽略此前尚未读取完成的暂存上传', async () => {
+  const old = 'session-old-qa', next = 'session-new-qa';
+  const startup = deferred<void>(), held = deferred<any>();
+  const env = controlledDesktop(old, { [old]: [], [next]: [] });
+  const saved = row('existing-upload', 'paused', 'upload');
+  Object.assign(env.desktop, {
+    uploads: vi.fn(async () => [{ ...saved }]),
+    readUpload: vi.fn(async () => { startup.resolve(); return held.promise; }),
+  });
+  vi.mocked(uploadEmployeeFile).mockResolvedValue({ attachmentRefId: '6767' });
+  await refreshTransfers();
+  const record = transferRecords.value.find(r => r.id === saved.id)!;
+  expect(record.status).toBe('paused');
+  const pending = controlTransfer(record, 'resume').catch(() => undefined);
+  await startup.promise;
+  session.user = { ...session.user };
+  env.setContext(next);
+  await refreshTransfers();
+  held.resolve({ ...saved, bytes: [65] });
+  await pending;
+  expect({ initiated: vi.mocked(uploadEmployeeFile).mock.calls.length, visible: transferRecords.value.find(r => r.id === saved.id)?.status }).toEqual({ initiated: 0, visible: 'paused' });
+});
+
+
+it('PR24-R03b 切换账号后迟到读取不启动上传且新账号记录保持原状', async () => {
+  const scopeA = 'session-r03b-a', scopeB = 'session-r03b-b';
+  const held = deferred<any>();
+  const env = controlledDesktop(scopeA, { [scopeA]: [], [scopeB]: [] });
+  const saved = row('switch-upload', 'paused', 'upload');
+  Object.assign(env.desktop, {
+    uploads: vi.fn(async (ctx: string) => ctx === scopeA ? [{ ...saved }] : [{ ...saved, fileName: 'new-account.txt' }]),
+    readUpload: vi.fn(async () => held.promise),
+  });
+  vi.mocked(uploadEmployeeFile).mockResolvedValue({ attachmentRefId: '6868' });
+  await refreshTransfers();
+  const pending = controlTransfer(transferRecords.value.find(r => r.id === saved.id)!, 'resume').catch(() => undefined);
+  await vi.waitFor(() => expect((env.desktop as { readUpload?: { mock?: unknown } }).readUpload).toBeDefined());
+  env.setContext(scopeB);
+  await refreshTransfers();
+  held.resolve({ ...saved, bytes: [66] });
+  await pending;
+  expect({ initiated: vi.mocked(uploadEmployeeFile).mock.calls.length, status: transferRecords.value.find(r => r.id === saved.id)?.status }).toEqual({ initiated: 0, status: 'paused' });
+});
+
+it('PR24-R03c 读取异常时保持暂停且不启动上传，恢复后同一登录只发起一次', async () => {
+  const scope = 'session-r03c';
+  const env = controlledDesktop(scope, { [scope]: [] });
+  const saved = row('error-upload', 'paused', 'upload');
+  Object.assign(env.desktop, {
+    uploads: vi.fn(async () => [{ ...saved }]),
+    readUpload: vi.fn(async () => { throw new Error('temporary read failure'); }),
+  });
+  vi.mocked(uploadEmployeeFile).mockResolvedValue({ attachmentRefId: '6969' });
+  await refreshTransfers();
+  await expect(controlTransfer(transferRecords.value.find(r => r.id === saved.id)!, 'resume')).resolves.toBeUndefined();
+  expect({ initiated: vi.mocked(uploadEmployeeFile).mock.calls.length, status: transferRecords.value.find(r => r.id === saved.id)?.status }).toEqual({ initiated: 0, status: 'paused' });
+  Object.assign(env.desktop, {
+    uploads: vi.fn(async () => [{ ...saved }]),
+    readUpload: vi.fn(async () => ({ ...saved, bytes: [67] })),
+  });
+  await controlTransfer(transferRecords.value.find(r => r.id === saved.id)!, 'resume');
+  expect(vi.mocked(uploadEmployeeFile)).toHaveBeenCalledTimes(1);
+});

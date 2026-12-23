@@ -146,12 +146,31 @@ export async function refreshTransfers() {
   for (const [key, marked] of clearedTransferMarks) if (marked <= appliedRefreshOrder) clearedTransferMarks.delete(key);
   for (const row of visibleDownloads) if (row.status !== 'failed') { const owner = ownersAtStart.get(row.id); if (owner) cancelDownloadRetry(row.id, owner); }
 }
-async function runUpload(record: TransferRecord, file: File, stage: boolean) {
+function uploadGuard() {
+  let user: unknown;
+  try { user = useSessionStore().user; } catch { user = undefined; }
+  return { version: accountVersion, user, context: account };
+}
+function sessionUnchanged(guard: { version: number; user: unknown; context: string | null }) {
+  let user: unknown;
+  try { user = useSessionStore().user; } catch { user = undefined; }
+  // 登录实例失效时必须与任务归属一并比较上下文，避免同账号重登后旧读取覆盖新会话。
+  if (guard.version !== accountVersion || guard.context !== account) return false;
+  // 有上下文时以生效上下文作为归属依据；无上下文模式（既有单元测试替身）以登录实例或 userId 为准。
+  return guard.context ? guard.context === account : guard.user === user || (guard.user as { userId?: string } | undefined)?.userId === (user as { userId?: string } | undefined)?.userId;
+}
+async function runUpload(record: TransferRecord, file: File, stage: boolean, guard?: { version: number; user: unknown; context: string | null }) {
   const controller = new AbortController();
   activeUploads.set(record.id, controller); uploadFiles.set(record.id, file);
   record.status = 'pending'; record.received = 0; record.error = '';
   try {
     const result = await uploadEmployeeFile({ file, ownerType: record.ownerType, ownerId: record.ownerId, folderId: record.folderId, transferId: record.id, taskId: record.taskId, conversationId: record.conversationId, stage, signal: controller.signal, onProgress: bytes => { record.received = bytes; } });
+    if (guard && !sessionUnchanged(guard)) {
+      controller.abort();
+      record.status = 'paused'; record.received = 0; record.error = '';
+      uploadFiles.delete(record.id);
+      return undefined;
+    }
     record.status = 'done'; record.received = file.size;
     uploadFiles.delete(record.id);
     return result;
@@ -176,6 +195,8 @@ export async function startDriveUpload(file: File, folderId: string | null) {
   return runUpload(transferRecords.value[0], file, true);
 }
 export async function controlTransfer(record: TransferRecord, action: 'pause' | 'resume' | 'cancel') {
+  // 首次 await 之前捕获发起时的登录实例与上下文，跨异步边界后据此确认归属。
+  const guard = uploadGuard();
   const context = await manualTransferScope();
   if (context === scopeContextFailed) throw new Error(record.direction === 'download' ? '下载记录不可用' : '登录状态读取失败，请稍后重试');
   if (context === scopeContextChanged) throw new Error(record.direction === 'download' ? '下载记录不可用' : '登录状态已变化，请稍后重试');
@@ -194,8 +215,8 @@ export async function controlTransfer(record: TransferRecord, action: 'pause' | 
   } else {
     if (activeUploads.has(record.id)) return;
     const file = uploadFiles.get(record.id);
-    if (file) return runUpload(record, file, true);
-    return retryUpload(record.id);
+    if (file) return runUpload(record, file, true, guard);
+    return retryUpload(record.id, guard);
   }
 }
 export async function clearCompletedTransfers() {
@@ -235,12 +256,19 @@ export async function clearCompletedTransfers() {
   if (failed) throw failure;
 }
 export async function uploads() { const context = await currentContext(); return context ? window.workforceDesktop!.uploads(context) : []; }
-export async function retryUpload(id: string) {
-  const context = await currentContext(); if (!context) return;
-  const record = await window.workforceDesktop!.readUpload(context, id);
+export async function retryUpload(id: string, outerGuard?: { version: number; user: unknown; context: string | null }) {
+  const guard = outerGuard ?? uploadGuard();
+  let context: string | null = null;
+  try { context = await currentContext(); } catch { return undefined; }
+  if (!context || !sessionUnchanged(guard)) return undefined;
+  let record;
+  try { record = await window.workforceDesktop!.readUpload(context, id); } catch { return undefined; }
+  if (!sessionUnchanged(guard)) return undefined;
   const file = new File([new Uint8Array(record.bytes)], record.fileName, { type: record.mimeType });
   const visible = transferRecords.value.find(row => row.id === id);
-  if (visible) return runUpload(visible, file, false);
-  return uploadEmployeeFile({ file, ownerType: record.ownerType, ownerId: record.ownerId, folderId: record.folderId, transferId: id, taskId: record.taskId, conversationId: record.conversationId });
+  if (visible) return runUpload(visible, file, false, guard);
+  const result = await uploadEmployeeFile({ file, ownerType: record.ownerType, ownerId: record.ownerId, folderId: record.folderId, transferId: id, taskId: record.taskId, conversationId: record.conversationId });
+  if (!sessionUnchanged(guard)) return undefined;
+  return result;
 }
 export async function discardUpload(id: string) { const context = await currentContext(); if (context) await window.workforceDesktop!.discardUpload(context, id); }
