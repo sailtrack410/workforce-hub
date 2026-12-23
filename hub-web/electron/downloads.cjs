@@ -36,11 +36,26 @@ class Downloads {
       delete record.error;
       delete record.completedAt;
     }
-    const entry = { scope, item, record, savedAt: 0, ended: false, retired: false };
+    const entry = { scope, item, record, savedAt: 0, ended: false, retired: false, lastError: null };
     entry.done = new Promise(resolve => { entry.resolveDone = resolve; });
     this.active.set(id, entry);
-    const save = () => { this.store.save(scope, id, record); entry.savedAt = Date.now(); };
-    save();
+    // 读取时合并未落盘的写入，避免首存失败或结束回调写盘失败时显示与磁盘不一致。
+    const save = () => {
+      try {
+        this.store.save(scope, id, record);
+        entry.savedAt = Date.now();
+        entry.lastError = null;
+        return null;
+      } catch (error) {
+        entry.lastError = error;
+        return error;
+      }
+    };
+    const error = save();
+    if (error) {
+      this.active.delete(id);
+      throw error;
+    }
     item.on('updated', (_event, state) => {
       if (this.active.get(id) !== entry || entry.retired) return;
       record.received = item.getReceivedBytes(); record.fileSize = item.getTotalBytes();
@@ -94,10 +109,19 @@ class Downloads {
     this.store.save(scope, id, { ...row, status: 'failed', error: '下载启动超时，请重试' });
   }
   list(scope) {
-    return this.store.list(scope).filter(row => row.direction === 'download').map(row => {
+    const stored = this.store.list(scope).filter(row => row.direction === 'download');
+    const rows = stored.map(row => {
       const live = this.active.get(row.id);
       return live?.scope === scope ? { ...live.record } : { ...row, status: ['pending', 'paused'].includes(row.status) ? 'failed' : row.status };
     });
+    // 未落盘的活跃记录优先显示，避免磁盘状态滞后于内存状态。
+    for (const [id, live] of this.active) {
+      if (live.scope !== scope) continue;
+      const index = rows.findIndex(row => row.id === id);
+      if (index >= 0) rows[index] = { ...live.record };
+      else rows.push({ ...live.record });
+    }
+    return rows.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
   }
   control(scope, id, action) {
     const entry = this.active.get(id);

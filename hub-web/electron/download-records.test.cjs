@@ -120,3 +120,36 @@ test('完成记录按最近完成保留 100 条，兼容旧字段且上传清理
   assert.equal(new Downloads(store).list('a').filter(row => row.status === 'done').length, 100);
   assert.equal(store.list('a').filter(row => row.direction !== 'download' && row.status === 'done').length, 100);
 }));
+
+test('PR24-R01 重试初次写盘失败后旧失败记录仍可手动重试', async () => fixture(async (downloads, store) => {
+  const first = item();
+  const id = downloads.attach('a', first, { attachmentRefId: '8100' });
+  first.emit('done', {}, 'interrupted');
+  await downloads.prepareRetry('a', id);
+  const retry = item();
+  const save = store.save;
+  store.save = () => { throw new Error('simulated transient write failure'); };
+  try { assert.throws(() => downloads.attach('a', retry, { attachmentRefId: '8100', retryOf: id }), /transient/); }
+  finally { store.save = save; }
+  retry.cancel();
+  const result = { stored: store.list('a')[0].status, displayed: downloads.list('a')[0].status };
+  let next = 'allowed';
+  try { await downloads.prepareRetry('a', id); } catch (err) { next = err.message; }
+  assert.deepEqual({ ...result, next }, { stored: 'failed', displayed: 'failed', next: 'allowed' });
+}));
+
+
+test('PR24-R01b 结束回调写盘失败时不虚报落盘且占用可释放', async () => fixture(async (downloads, store) => {
+  const first = item();
+  const id = downloads.attach('a', first, { attachmentRefId: '8200' });
+  const save = store.save;
+  store.save = () => { throw new Error('simulated completion write failure'); };
+  try { first.emit('done', {}, 'completed'); }
+  finally { store.save = save; }
+  assert.equal(first.listenerCount('done'), 0);
+  assert.equal(downloads.list('a').some(row => row.status === 'done'), false);
+  assert.equal(store.list('a')[0].status, 'pending');
+  assert.equal(downloads.active.has(id), false);
+  assert.equal(downloads.list('a')[0].status, 'failed');
+  assert.equal(await downloads.prepareRetry('a', id), undefined);
+}));
