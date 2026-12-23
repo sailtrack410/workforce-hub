@@ -1952,3 +1952,28 @@ test('ReviewR1 同 URL 两个同时有效派发按实际 URL 逆序归属且同�
     assert.equal(r.invoke('downloads:list', ctx).length, 2);
   } finally { r.cleanup(); }
 });
+
+test('PR24-R02 注销后旧会话的200条等待不能阻塞重登首个下载', async () => {
+  const r = await runtime({ fakeTimers: true });
+  try {
+    await r.invoke('settings:choose-download-directory');
+    await r.invoke('cache:bind-account');
+    const old = await r.invoke('cache:context');
+    for (let i = 0; i < 200; i++) await r.invoke('desktop:download', '/api/employee/files/download/QA' + i, { attachmentRefId: String(i+1) }, old);
+    await assert.rejects(r.invoke('desktop:download', '/api/employee/files/download/OVER', { attachmentRefId: '201' }, old), /下载等待任务过多/);
+    const stale = r.downloads[0];
+    await r.invoke('cache:logout');
+    await r.invoke('cache:bind-account');
+    const current = await r.invoke('cache:context');
+    assert.notEqual(old, current);
+    await r.invoke('desktop:download', '/api/employee/files/download/NEW', { attachmentRefId: '202' }, current);
+    const late = downloadItem(stale, 'latest.txt');
+    r.session.emit('will-download', {}, late);
+    assert.equal(late.cancelled, true);
+    const fresh = downloadItem(r.downloads.at(-1), 'latest.txt');
+    r.session.emit('will-download', {}, fresh);
+    assert.equal(fresh.target, path.join(r.dir, 'latest.txt'));
+    fresh.emit('done', {}, 'completed');
+    assert.deepEqual(r.invoke('downloads:list', current).map(x => [x.attachmentRefId, x.status]), [['202', 'done']]);
+  } finally { r.cleanup(); }
+});

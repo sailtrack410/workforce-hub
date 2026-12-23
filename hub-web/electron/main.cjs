@@ -100,7 +100,10 @@ function prunePendingDownloads(now = Date.now()) {
 
 function ensurePendingDownloadCapacity() {
   prunePendingDownloads();
-  if (pendingDownloads.size >= MAX_PENDING_DOWNLOADS) throw new Error('下载等待任务过多，请稍后重试');
+  // 旧会话遗留的失效登记不再占用当前会话名额，但仍保留到其迟到事件被取消为止。
+  let live = 0;
+  for (const entry of pendingDownloads.values()) if (!entry.expired) live += 1;
+  if (live >= MAX_PENDING_DOWNLOADS) throw new Error('下载等待任务过多，请稍后重试');
 }
 
 function releaseRetryClaim(claim) {
@@ -166,6 +169,8 @@ function clearAccountResources() {
   downloadSession += 1;
   clearRetryClaims();
   downloads?.cancelAll();
+  // 结束登录后旧会话的等待登记已失效，立即释放名额；迟到事件按已失效标记取消。
+  for (const entry of pendingDownloads.values()) entry.expired = true;
   prunePendingDownloads();
   for (const notification of notifications.values()) notification.close();
   notifications.clear();
