@@ -34,7 +34,7 @@ contextBridge.exposeInMainWorld('workforceDesktop', {
   chooseDownloadDirectory: () => ipcRenderer.invoke('settings:choose-download-directory'),
   notify: (payload) => ipcRenderer.invoke('desktop:notify', payload),
   dismissNotifications: () => ipcRenderer.invoke('desktop:dismiss-notifications'),
-  download: (url, metadata) => ipcRenderer.invoke('desktop:download', url, metadata),
+  download: (url, metadata, context) => ipcRenderer.invoke('desktop:download', url, metadata, context),
   downloads: (context) => ipcRenderer.invoke('downloads:list', context),
   controlDownload: (context, id, action) => ipcRenderer.invoke('downloads:control', context, id, action),
   discardDownload: (context, id) => ipcRenderer.invoke('downloads:discard', context, id),

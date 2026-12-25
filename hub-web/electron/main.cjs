@@ -42,12 +42,18 @@ let diagnostics;
 let assets;
 let transfers;
 let downloads;
+let downloadSession = 0;
 const pendingDownloads = new Map();
+const retryClaims = new Map();
+const PENDING_DOWNLOAD_TTL_MS = 10 * 60_000;
+const MAX_PENDING_DOWNLOADS = 200;
+const RETRY_START_TIMEOUT_MS = 15_000;
+const DOWNLOAD_DISPATCH_MARKER = '__wf_dispatch';
 let reminderTimer;
 let remindersOffline = false;
 const notifications = new Map();
 const notified = new Set();
-const downloadPaths = new Set();
+const downloadPaths = new Map();
 const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 let offlineDeadline;
 let offlineExpiryTimer;
@@ -65,12 +71,107 @@ function closeImageViewer(destroy = true) {
   if (destroy && viewer && !viewer.isDestroyed()) viewer.destroy();
 }
 
+function createDispatchUrl(url, token) {
+  const href = new URL(url).href;
+  const marker = `${DOWNLOAD_DISPATCH_MARKER}=${token}`;
+  return href.includes('#') ? `${href}&${marker}` : `${href}#${marker}`;
+}
+
+function extractDispatchToken(item) {
+  const candidates = [...(item.getURLChain?.() || []), item.getURL?.()].filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      const hash = new URL(candidate).hash;
+      if (!hash) continue;
+      const values = new URLSearchParams(hash.slice(1)).getAll(DOWNLOAD_DISPATCH_MARKER);
+      if (values.length) return values[values.length - 1] || '';
+    } catch {
+      // 忽略无法解析的链项，继续检查其余链项
+    }
+  }
+  return null;
+}
+
+function prunePendingDownloads(now = Date.now()) {
+  for (const [token, entry] of pendingDownloads) {
+    if (now - entry.createdAt >= PENDING_DOWNLOAD_TTL_MS) pendingDownloads.delete(token);
+  }
+}
+
+function ensurePendingDownloadCapacity() {
+  prunePendingDownloads();
+  // 旧会话遗留的失效登记不再占用当前会话名额，但仍保留到其迟到事件被取消为止。
+  let live = 0;
+  for (const entry of pendingDownloads.values()) if (!entry.expired) live += 1;
+  if (live >= MAX_PENDING_DOWNLOADS) throw new Error('下载等待任务过多，请稍后重试');
+}
+
+function releaseRetryClaim(claim) {
+  if (!claim) return;
+  if (claim.timer) clearTimeout(claim.timer);
+  claim.timer = undefined;
+  if (retryClaims.get(claim.key) === claim) retryClaims.delete(claim.key);
+}
+
+function clearRetryClaims() {
+  for (const claim of retryClaims.values()) if (claim.timer) clearTimeout(claim.timer);
+  retryClaims.clear();
+}
+
+function acquireRetryClaim(scope, session, retryOf) {
+  const key = scope + '\n' + retryOf;
+  if (retryClaims.has(key)) throw new Error('下载正在启动，请稍后重试');
+  const claim = { key, scope, session, retryOf, pending: null, started: false, timer: undefined };
+  claim.timer = setTimeout(() => {
+    if (retryClaims.get(key) !== claim) return;
+    if (claim.pending) {
+      claim.pending.expired = true;
+      removePendingDownload(claim.pending);
+      try {
+        downloads?.markRetryTimeout(claim.scope, claim.retryOf);
+      } catch {
+        // 超时提示读写失败不应阻止释放重试占用
+      }
+    }
+    releaseRetryClaim(claim);
+  }, RETRY_START_TIMEOUT_MS);
+  claim.timer?.unref?.();
+  retryClaims.set(key, claim);
+  return claim;
+}
+
+function queuePendingDownload(url, metadata, claim = null) {
+  ensurePendingDownloadCapacity();
+  const token = randomUUID();
+  const pending = {
+    token,
+    url: createDispatchUrl(url, token),
+    scope: activeAccount?.scope,
+    session: downloadSession,
+    metadata,
+    createdAt: Date.now(),
+    expired: false,
+    claim,
+  };
+  pendingDownloads.set(token, pending);
+  if (claim) { claim.pending = pending; claim.started = true; }
+  return pending;
+}
+
+function removePendingDownload(pending) {
+  if (pending) pendingDownloads.delete(pending.token);
+}
+
 function clearAccountResources() {
   lastConnectivityProbe = undefined;
   remindersOffline = false;
   closeImageViewer();
+  downloadSession += 1;
+  clearRetryClaims();
   downloads?.cancelAll();
-  pendingDownloads.clear();
+  // 结束登录后旧会话的等待登记已失效，立即释放名额；迟到事件按已失效标记取消。
+  for (const entry of pendingDownloads.values()) entry.expired = true;
+  prunePendingDownloads();
   for (const notification of notifications.values()) notification.close();
   notifications.clear();
   notified.clear();
@@ -286,8 +387,13 @@ async function createWindow() {
   mainWindow.webContents.session.webRequest.onCompleted(
     { urls: ['http://127.0.0.1/*', 'http://localhost/*'] }, renewSession);
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (new URL(url).origin === new URL(mainWindow.webContents.getURL()).origin && /\/api\/employee\/(files|im\/attachments|workflow\/attachments)\/download\//.test(new URL(url).pathname)) {
-      mainWindow.webContents.downloadURL(url, { headers: { 'X-Workforce-Client': 'desktop' } });
+    const target = new URL(url);
+    if (target.origin === new URL(mainWindow.webContents.getURL()).origin && /\/api\/employee\/(files|im\/attachments|workflow\/attachments)\/download\//.test(target.pathname)) {
+      let pending;
+      try { pending = queuePendingDownload(target.href, {}); }
+      catch { return { action: 'deny' }; }
+      try { mainWindow.webContents.downloadURL(pending.url, { headers: { 'X-Workforce-Client': 'desktop' } }); }
+      catch { removePendingDownload(pending); return { action: 'deny' }; }
       return { action: 'deny' };
     }
     void shell.openExternal(url);
@@ -475,7 +581,12 @@ app.whenReady().then(async () => {
   handle('transfers:read', (_event, context, id) => transfers.read(requireCache(context), id));
   handle('transfers:status', (_event, context, id, status) => transfers.status(requireCache(context), id, status));
   handle('transfers:discard', (_event, context, id) => transfers.discard(requireCache(context), id));
-  handle('downloads:list', (_event, context) => downloads.list(requireCache(context)));
+  handle('downloads:list', (_event, context) => {
+    const scope = requireCache(context);
+    const rows = downloads.list(scope);
+    const starting = new Set([...retryClaims.values()].filter(claim => claim.scope === scope && claim.session === downloadSession && claim.started).map(claim => claim.retryOf));
+    return starting.size ? rows.map(row => starting.has(row.id) ? { ...row, status: 'starting', error: undefined } : row) : rows;
+  });
   handle('downloads:control', (_event, context, id, action) => downloads.control(requireCache(context), id, action));
   handle('downloads:discard', (_event, context, id) => downloads.discard(requireCache(context), id));
   handle('downloads:open', async (_event, context, id, location) => {
@@ -576,17 +687,34 @@ app.whenReady().then(async () => {
   const session = require('electron').session.defaultSession;
   session.on('will-download', (_event, item) => {
     try {
+      prunePendingDownloads();
+      const token = extractDispatchToken(item);
+      let pending;
+      if (token !== null) {
+        pending = token ? pendingDownloads.get(token) : undefined;
+        if (!pending) {
+          item.cancel();
+          return;
+        }
+        pendingDownloads.delete(token);
+        releaseRetryClaim(pending.claim);
+        if (pending.expired || pending.session !== downloadSession || pending.scope !== activeAccount?.scope) {
+          item.cancel();
+          return;
+        }
+      }
       const target = downloadPath(preferences.get().downloadDirectory, item.getFilename(), downloadPaths);
-      downloadPaths.add(target);
-      item.once('done', () => downloadPaths.delete(target));
+      const owner = {};
+      downloadPaths.set(target, owner);
+      item.once('done', () => { if (downloadPaths.get(target) === owner) downloadPaths.delete(target); });
       item.setSavePath(target);
-      const url = item.getURLChain()[0] || item.getURL();
-      const pending = pendingDownloads.get(url)?.shift();
-      if (!pendingDownloads.get(url)?.length) pendingDownloads.delete(url);
-      if (pending && pending.scope !== activeAccount?.scope) { item.cancel(); return; }
       if (activeAccount) downloads.attach(activeAccount.scope, item, pending?.metadata);
     }
-    catch { item.cancel(); dialog.showErrorBox('下载失败', '下载目录不可写，请在设置中更改目录'); }
+    catch (error) {
+      item.cancel();
+      const message = error && /下载任务|下载已|传输可以重试/.test(error.message || '') ? error.message : '下载目录不可写，请在设置中更改目录';
+      dialog.showErrorBox('下载失败', message);
+    }
   });
   handle('settings:get', () => settingsResponse());
   handle('settings:update', (_event, patch) => {
@@ -653,17 +781,43 @@ app.whenReady().then(async () => {
     return updateReminderConnectivity(await checkAccountConnectivity(cacheContext, offline === true, urgent === true));
   });
   reminderTimer = setInterval(checkReminders, 30000); reminderTimer.unref();
-  handle('desktop:download', (event, rawUrl, metadata) => {
+  handle('desktop:download', async (event, rawUrl, metadata, context) => {
     const url = new URL(rawUrl, mainWindow.webContents.getURL());
     const origin = new URL(mainWindow.webContents.getURL()).origin;
     if (!['http:', 'https:'].includes(url.protocol) || url.origin !== origin) throw new Error('下载地址无效');
     if (!/^\/api\/employee\/(files|im\/attachments|workflow\/attachments)\/download\//.test(url.pathname)) throw new Error('下载地址无效');
-    if (activeAccount) {
-      const queue = pendingDownloads.get(url.href) || [];
-      queue.push({ scope: activeAccount.scope, metadata: metadata && /^\d+$/.test(String(metadata.attachmentRefId)) ? { attachmentRefId: String(metadata.attachmentRefId) } : {} });
-      pendingDownloads.set(url.href, queue);
+    const parsed = {};
+    if (metadata && /^\d+$/.test(String(metadata.attachmentRefId))) parsed.attachmentRefId = String(metadata.attachmentRefId);
+    if (metadata && typeof metadata.retryOf === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(metadata.retryOf)) parsed.retryOf = metadata.retryOf;
+    const scope = context !== undefined ? requireCache(context) : activeAccount?.scope;
+    const session = downloadSession;
+    if (!scope) throw new Error('本地账号已切换，请重新加载');
+    let claim;
+    if (parsed.retryOf) {
+      ensurePendingDownloadCapacity();
+      claim = acquireRetryClaim(scope, session, parsed.retryOf);
+      try {
+        await downloads.prepareRetry(scope, parsed.retryOf);
+        const currentScope = context !== undefined ? requireCache(context) : activeAccount?.scope;
+        if (currentScope !== scope || downloadSession !== session) throw new Error('本地账号已切换，请重新加载');
+        if (retryClaims.get(claim.key) !== claim) throw new Error('下载启动已超时，请重试');
+      } catch (error) {
+        releaseRetryClaim(claim);
+        throw error;
+      }
     }
-    event.sender.downloadURL(url.href, { headers: { 'X-Workforce-Client': 'desktop' } });
+    let pending;
+    try { pending = queuePendingDownload(url.href, parsed, claim); }
+    catch (error) {
+      releaseRetryClaim(claim);
+      throw error;
+    }
+    try { event.sender.downloadURL(pending.url, { headers: { 'X-Workforce-Client': 'desktop' } }); }
+    catch (error) {
+      removePendingDownload(pending);
+      releaseRetryClaim(claim);
+      throw error;
+    }
   });
   store = new MessageStore(path.join(app.getPath('userData'), 'messages.sqlite'));
   handle('messages:list', (_event, userId, conversationId, options, context) =>
@@ -703,6 +857,7 @@ app.on('before-quit', () => {
 app.on('will-quit', () => {
   clearInterval(reminderTimer);
   clearOfflineExpiry();
+  clearRetryClaims();
   powerMonitor.removeListener('resume', expireOfflineBinding);
   appServer?.close(); localStore?.close(); store?.close();
 });

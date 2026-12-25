@@ -12,7 +12,7 @@ vi.mock('@/api', async original => ({
   },
 }));
 vi.mock('@/stores/session', () => ({ useSessionStore: () => ({ user: { userId: '9007199254740993' } }) }));
-vi.mock('@/services/transfers', () => ({ transferRecords: { value: [] }, refreshTransfers: vi.fn(async () => undefined), startDriveUpload: vi.fn(), controlTransfer: vi.fn(), clearCompletedTransfers: vi.fn() }));
+vi.mock('@/services/transfers', () => ({ transferRecords: { value: [] }, refreshTransfers: vi.fn(async () => undefined), startDriveUpload: vi.fn(), controlTransfer: vi.fn(), clearCompletedTransfers: vi.fn(), startDownloadRetry: vi.fn(() => Symbol('retry')), refreshDownloadRetry: vi.fn(), cancelDownloadRetry: vi.fn(), isDownloadRetryPending: vi.fn(() => false) }));
 vi.mock('@/composables/useToast', () => ({ useToast: () => ({ message: '', show: vi.fn() }) }));
 const folder = '9007199254740993';
 const file = (id = '9007199254740995', name = '文件.pdf') => ({ attachmentRefId: id, displayName: name, fileSize: 128 });
@@ -89,7 +89,7 @@ it('桌面批量下载逐个申请 SINGLE 票据，失败重试重新取票并�
   expect(request.mock.calls.map(([url, init]) => [url, JSON.parse(init!.body as string)])).toEqual(
     ids.map(id => [`/api/employee/files/${id}/download-tickets`, { downloadType: 'SINGLE' }]));
   expect(download.mock.calls).toEqual(ids.map((attachmentRefId, i) => [
-    `/api/employee/files/download/DL${i + 1}`, { attachmentRefId },
+    `/api/employee/files/download/DL${i + 1}`, i === 2 ? { attachmentRefId, retryOf: 'failed' } : { attachmentRefId },
   ]));
 });
 it('批量移动保留失败项，目标目录原样传递大整数 ID', async () => {
